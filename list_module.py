@@ -56,4 +56,5 @@ ICON_LANGUESE = {
 	"bat": f"{path}/icon/icon_L/icon_languese_batch.png",
 	"sh": f"{path}/icon/icon_L/icon_languese_powershell.png",
     "ps1": f"{path}/icon/icon_L/icon_languese_powershell.png",
+    "unknow": f"{path}/icon/icon_L/icon_languese_unknow.png",
 }

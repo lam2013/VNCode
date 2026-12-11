@@ -1267,6 +1267,530 @@ def apply_extension_hooks(extensions: list):
 
 
 # ═══════════════════════════════════════════════════════════════════════════
+# PART 4.5: Auto-Hook LSP Registry (Server URL / GitHub Repo / Stdio Command)
+# ═══════════════════════════════════════════════════════════════════════════
+
+import threading
+import subprocess
+import shlex
+import urllib.request
+import urllib.parse
+
+# Dict ánh xạ: Tên ngôn ngữ lập trình (head) -> Link LSP Server / GitHub Repo / Lệnh LSP
+# Chỉ cần thêm hoặc sửa cặp {ngôn_ngữ: nguồn_LSP}, hệ thống sẽ tự động hook.
+LSP_SERVER_REGISTRY: Dict[str, str] = {
+    "html": "https://github.com/microsoft/vscode-html-languageservice",
+    "css": "https://github.com/microsoft/vscode-css-languageservice",
+    "javascript": "https://github.com/typescript-language-server/typescript-language-server",
+    "typescript": "https://github.com/typescript-language-server/typescript-language-server",
+    "python": "https://github.com/python-lsp/python-lsp-server",
+    "cpp": "https://github.com/MaskRay/ccls",
+    "c": "https://github.com/MaskRay/ccls",
+    "csharp": "https://github.com/razzmatazz/csharp-language-server",
+    "go": "https://github.com/golang/tools/tree/master/gopls",
+    "rust": "https://github.com/rust-lang/rust-analyzer",
+}
+
+# Ánh xạ fallback binary phổ biến khi nguồn là GitHub repo
+_REPO_DEFAULT_BINARIES: Dict[str, List[str]] = {
+    "html": ["vscode-html-language-server --stdio"],
+    "css": ["vscode-css-language-server --stdio"],
+    "javascript": ["typescript-language-server --stdio"],
+    "typescript": ["typescript-language-server --stdio"],
+    "python": ["pylsp", "pyright-langserver --stdio"],
+    "cpp": ["ccls", "clangd"],
+    "c": ["ccls", "clangd"],
+    "csharp": ["csharp-ls"],
+    "go": ["gopls"],
+    "rust": ["rust-analyzer"],
+}
+
+
+class GenericStdioLspClient:
+    """Client JSON-RPC 2.0 giao tiếp với bất kỳ LSP server nào chạy qua stdio."""
+
+    def __init__(self, command: str, project_root: str = "."):
+        self.command = command
+        self.project_root = os.path.abspath(project_root)
+        self.process: Optional[subprocess.Popen] = None
+        self.connected = False
+        self._msg_id = 0
+        self._lock = threading.Lock()
+        self._pending: Dict[int, threading.Event] = {}
+        self._responses: Dict[int, Dict[str, Any]] = {}
+        self._reader_thread: Optional[threading.Thread] = None
+        self._opened_docs: set = set()
+
+    def start(self) -> bool:
+        if self.connected and self.process and self.process.poll() is None:
+            return True
+        try:
+            args = shlex.split(self.command, posix=(os.name != "nt"))
+            if not args:
+                return False
+            exe_path = shutil.which(args[0])
+            if not exe_path and not os.path.exists(args[0]):
+                return False
+            args[0] = exe_path or args[0]
+
+            kwargs: Dict[str, Any] = {
+                "stdin": subprocess.PIPE,
+                "stdout": subprocess.PIPE,
+                "stderr": subprocess.PIPE,
+            }
+            if os.name == "nt":
+                kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+
+            self.process = subprocess.Popen(args, **kwargs)
+            self._reader_thread = threading.Thread(target=self._read_loop, daemon=True)
+            self._reader_thread.start()
+            self.connected = self._initialize()
+            return self.connected
+        except Exception as e:
+            logger.debug(f"GenericStdioLspClient start failed ({self.command}): {e}")
+            self.connected = False
+            return False
+
+    def stop(self) -> None:
+        self.connected = False
+        if self.process:
+            try:
+                self.process.terminate()
+                self.process.wait(timeout=2)
+            except Exception:
+                try:
+                    self.process.kill()
+                except Exception:
+                    pass
+            self.process = None
+
+    def _send_raw(self, payload: Dict[str, Any]) -> None:
+        if not self.process or not self.process.stdin:
+            return
+        body = json.dumps(payload).encode("utf-8")
+        header = f"Content-Length: {len(body)}\r\n\r\n".encode("ascii")
+        with self._lock:
+            self.process.stdin.write(header + body)
+            self.process.stdin.flush()
+
+    def send_request(self, method: str, params: Dict[str, Any], timeout: float = 3.0) -> Optional[Dict[str, Any]]:
+        if not self.process or self.process.poll() is not None:
+            return None
+        with self._lock:
+            self._msg_id += 1
+            req_id = self._msg_id
+            ev = threading.Event()
+            self._pending[req_id] = ev
+
+        self._send_raw({"jsonrpc": "2.0", "id": req_id, "method": method, "params": params})
+        if ev.wait(timeout=timeout):
+            with self._lock:
+                self._pending.pop(req_id, None)
+                return self._responses.pop(req_id, None)
+        with self._lock:
+            self._pending.pop(req_id, None)
+        return None
+
+    def send_notification(self, method: str, params: Dict[str, Any]) -> None:
+        if self.process and self.process.poll() is None:
+            self._send_raw({"jsonrpc": "2.0", "method": method, "params": params})
+
+    def _read_loop(self) -> None:
+        if not self.process or not self.process.stdout:
+            return
+        stdout = self.process.stdout
+        try:
+            while self.process and self.process.poll() is None:
+                headers = {}
+                while True:
+                    line = stdout.readline()
+                    if not line:
+                        return
+                    line_str = line.decode("ascii", errors="ignore").strip()
+                    if not line_str:
+                        break
+                    if ":" in line_str:
+                        k, v = line_str.split(":", 1)
+                        headers[k.strip().lower()] = v.strip()
+                content_len = int(headers.get("content-length", 0))
+                if content_len <= 0:
+                    continue
+                body = stdout.read(content_len)
+                if not body:
+                    return
+                msg = json.loads(body.decode("utf-8", errors="ignore"))
+                msg_id = msg.get("id")
+                if msg_id is not None:
+                    with self._lock:
+                        ev = self._pending.get(msg_id)
+                        if ev:
+                            self._responses[msg_id] = msg
+                            ev.set()
+        except Exception:
+            pass
+
+    def _initialize(self) -> bool:
+        root_uri = Path(self.project_root).as_uri()
+        resp = self.send_request("initialize", {
+            "processId": os.getpid(),
+            "rootUri": root_uri,
+            "capabilities": {
+                "textDocument": {
+                    "completion": {"completionItem": {"snippetSupport": False}}
+                }
+            }
+        }, timeout=4.0)
+        if resp and "result" in resp:
+            self.send_notification("initialized", {})
+            return True
+        return False
+
+    def get_completions(self, file_path: str, line: int, character: int, code: str = "", language_id: str = "") -> List[str]:
+        if not self.connected and not self.start():
+            return []
+        try:
+            uri = Path(os.path.abspath(file_path)).as_uri() if file_path else Path(self.project_root, f"untitled.{language_id or 'txt'}").as_uri()
+            if uri not in self._opened_docs:
+                self.send_notification("textDocument/didOpen", {
+                    "textDocument": {
+                        "uri": uri,
+                        "languageId": language_id or "plaintext",
+                        "version": 1,
+                        "text": code,
+                    }
+                })
+                self._opened_docs.add(uri)
+            else:
+                self.send_notification("textDocument/didChange", {
+                    "textDocument": {"uri": uri, "version": 2},
+                    "contentChanges": [{"text": code}],
+                })
+
+            resp = self.send_request("textDocument/completion", {
+                "textDocument": {"uri": uri},
+                "position": {"line": max(0, line), "character": max(0, character)},
+            }, timeout=2.0)
+            if not resp or "result" not in resp:
+                return []
+            result = resp["result"]
+            items = result.get("items", []) if isinstance(result, dict) else (result if isinstance(result, list) else [])
+            return [item.get("label", "") for item in items if isinstance(item, dict) and item.get("label")][:30]
+        except Exception as e:
+            logger.debug(f"GenericStdioLspClient completion error: {e}")
+            return []
+
+
+class RemoteLspClient:
+    """Client kết nối tới LSP Server qua HTTP/HTTPS JSON-RPC hoặc WebSocket."""
+
+    def __init__(self, endpoint_url: str):
+        self.endpoint_url = endpoint_url
+        self.connected = False
+        self._msg_id = 0
+
+    def start(self) -> bool:
+        try:
+            if self.endpoint_url.startswith(("http://", "https://")):
+                resp = self._http_rpc("initialize", {
+                    "processId": os.getpid(),
+                    "rootUri": None,
+                    "capabilities": {}
+                }, timeout=3.0)
+                self.connected = bool(resp and "result" in resp)
+                return self.connected
+            elif self.endpoint_url.startswith(("ws://", "wss://")):
+                # Hỗ trợ WebSocket nếu thư viện websocket-client có sẵn
+                try:
+                    import websocket  # type: ignore
+                    ws = websocket.create_connection(self.endpoint_url, timeout=3.0)
+                    ws.close()
+                    self.connected = True
+                    return True
+                except Exception:
+                    return False
+        except Exception as e:
+            logger.debug(f"RemoteLspClient connect error ({self.endpoint_url}): {e}")
+        return False
+
+    def _http_rpc(self, method: str, params: Dict[str, Any], timeout: float = 2.5) -> Optional[Dict[str, Any]]:
+        self._msg_id += 1
+        payload = json.dumps({
+            "jsonrpc": "2.0",
+            "id": self._msg_id,
+            "method": method,
+            "params": params,
+        }).encode("utf-8")
+        req = urllib.request.Request(
+            self.endpoint_url,
+            data=payload,
+            headers={"Content-Type": "application/json", "User-Agent": "VNCode-LSP-Client"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8", errors="ignore"))
+
+    def get_completions(self, file_path: str, line: int, character: int, code: str = "", language_id: str = "") -> List[str]:
+        if not self.connected and not self.start():
+            return []
+        try:
+            if self.endpoint_url.startswith(("http://", "https://")):
+                resp = self._http_rpc("textDocument/completion", {
+                    "textDocument": {"uri": file_path or "file:///untitled", "languageId": language_id, "text": code},
+                    "position": {"line": max(0, line), "character": max(0, character)},
+                })
+                if resp and "result" in resp:
+                    res = resp["result"]
+                    items = res.get("items", []) if isinstance(res, dict) else (res if isinstance(res, list) else [])
+                    return [item.get("label", "") if isinstance(item, dict) else str(item) for item in items][:30]
+        except Exception as e:
+            logger.debug(f"RemoteLspClient completion error: {e}")
+        return []
+
+    def stop(self) -> None:
+        self.connected = False
+
+
+class LspServerAutoHook:
+    """
+    Tự động đọc LSP_SERVER_REGISTRY (dict {language: link_server_or_github_repo})
+    và tự hook vào LSP server hoặc tải/clone repository từ GitHub.
+    Hoạt động độc lập, không thay đổi logic extension LSP hiện có.
+    """
+
+    def __init__(self, registry: Optional[Dict[str, str]] = None):
+        self.registry: Dict[str, str] = registry if registry is not None else LSP_SERVER_REGISTRY
+        self._lock = threading.Lock()
+        self._hooked_info: Dict[str, Dict[str, Any]] = {}
+        self._clients: Dict[str, Any] = {}
+        self._repo_keywords: Dict[str, List[str]] = {}
+        self._provider_registered = False
+
+    @staticmethod
+    def _get_cache_dir(language: str) -> Path:
+        appdata = os.environ.get("APPDATA", "")
+        base = Path(appdata) if appdata else Path.home()
+        target = base / "VNCode" / "lsp_repos" / language.lower()
+        target.mkdir(parents=True, exist_ok=True)
+        return target
+
+    @staticmethod
+    def _classify_source(source: str) -> str:
+        src = (source or "").strip()
+        lower = src.lower()
+        if "github.com/" in lower and lower.startswith(("http://", "https://")):
+            return "github_repo"
+        if lower.startswith(("ws://", "wss://", "http://", "https://")):
+            return "remote_server"
+        return "stdio_command"
+
+    @staticmethod
+    def _parse_github_url(url: str) -> Tuple[str, str]:
+        parsed = urllib.parse.urlparse(url.strip())
+        parts = [p for p in parsed.path.split("/") if p]
+        if len(parts) >= 2:
+            owner = parts[0]
+            repo = parts[1].removesuffix(".git")
+            return owner, repo
+        return "", ""
+
+    def _extract_keywords_from_repo_dir(self, repo_dir: Path) -> List[str]:
+        """Trích xuất snippets / keywords từ repo GitHub đã tải về."""
+        keywords: List[str] = []
+        try:
+            for json_file in repo_dir.rglob("*.json"):
+                if json_file.name in ("package.json", "tsconfig.json") or "node_modules" in json_file.parts:
+                    continue
+                if "snippet" in str(json_file).lower():
+                    data = load_snippets(str(json_file))
+                    if data:
+                        keywords.extend([c[0] for c in get_snippet_completions(data)])
+                if len(keywords) >= 200:
+                    break
+        except Exception:
+            pass
+        return list(dict.fromkeys(keywords))
+
+    def _fetch_github_repo(self, language: str, url: str) -> None:
+        """Clone hoặc tải zip repository từ GitHub về thư mục cache VNCode."""
+        owner, repo = self._parse_github_url(url)
+        if not owner or not repo:
+            return
+        cache_dir = self._get_cache_dir(language)
+        repo_dir = cache_dir / repo
+
+        try:
+            if not repo_dir.exists() or not any(repo_dir.iterdir()):
+                git_exe = shutil.which("git")
+                clone_url = f"https://github.com/{owner}/{repo}.git"
+                if git_exe:
+                    subprocess.run(
+                        [git_exe, "clone", "--depth", "1", clone_url, str(repo_dir)],
+                        capture_output=True,
+                        timeout=30,
+                        check=False,
+                    )
+                else:
+                    # Fallback tải archive zip từ GitHub nếu máy không có git
+                    for branch in ("main", "master"):
+                        zip_url = f"https://github.com/{owner}/{repo}/archive/refs/heads/{branch}.zip"
+                        zip_path = cache_dir / f"{repo}.zip"
+                        try:
+                            urllib.request.urlretrieve(zip_url, str(zip_path))
+                            with zipfile.ZipFile(zip_path, "r") as zf:
+                                zf.extractall(cache_dir)
+                            extracted = cache_dir / f"{repo}-{branch}"
+                            if extracted.exists() and not repo_dir.exists():
+                                extracted.rename(repo_dir)
+                            if zip_path.exists():
+                                zip_path.unlink()
+                            break
+                        except Exception:
+                            if zip_path.exists():
+                                zip_path.unlink()
+                            continue
+
+            if repo_dir.exists():
+                kws = self._extract_keywords_from_repo_dir(repo_dir)
+                if kws:
+                    with self._lock:
+                        self._repo_keywords[language] = kws
+                logger.info(f"GitHub LSP repo ready for {language}: {owner}/{repo} ({len(kws)} keywords)")
+        except Exception as e:
+            logger.debug(f"GitHub LSP fetch error for {language} ({url}): {e}")
+
+    def register_lsp_source(self, language: str, source: str) -> None:
+        """Đăng ký hoặc cập nhật nguồn LSP cho một ngôn ngữ vào registry."""
+        lang = language.lower().strip()
+        self.registry[lang] = source
+        self.hook_language(lang, source=source)
+
+    def hook_language(self, language: str, source: Optional[str] = None, async_fetch: bool = True) -> Dict[str, Any]:
+        """Tự động phân loại và hook vào LSP server hoặc GitHub repository cho ngôn ngữ."""
+        lang = language.lower().strip()
+        src = (source or self.registry.get(lang, "")).strip()
+        if not src:
+            return {"language": lang, "status": "not_found"}
+
+        kind = self._classify_source(src)
+        info: Dict[str, Any] = {"language": lang, "source": src, "kind": kind, "connected": False}
+
+        with self._lock:
+            self._hooked_info[lang] = info
+
+        if kind == "stdio_command":
+            client = GenericStdioLspClient(src)
+            if client.start():
+                with self._lock:
+                    self._clients[lang] = client
+                    info["connected"] = True
+                    logger.info(f"Auto-hooked stdio LSP for {lang}: {src}")
+
+        elif kind == "remote_server":
+            client = RemoteLspClient(src)
+            with self._lock:
+                self._clients[lang] = client
+            if async_fetch:
+                threading.Thread(target=lambda: info.update({"connected": client.start()}), daemon=True).start()
+            else:
+                info["connected"] = client.start()
+
+        elif kind == "github_repo":
+            # 1. Thử tìm binary LSP tương ứng đã cài trên máy (nếu có)
+            for cmd in _REPO_DEFAULT_BINARIES.get(lang, []):
+                client = GenericStdioLspClient(cmd)
+                if client.start():
+                    with self._lock:
+                        self._clients[lang] = client
+                        info["connected"] = True
+                        logger.info(f"Auto-hooked local LSP binary '{cmd}' for GitHub repo {lang}")
+                    break
+
+            # 2. Đồng bộ/tải GitHub repo về cache để lấy metadata & completions
+            if async_fetch:
+                threading.Thread(target=self._fetch_github_repo, args=(lang, src), daemon=True).start()
+            else:
+                self._fetch_github_repo(lang, src)
+
+        self._ensure_provider_registered()
+        return info
+
+    def _ensure_provider_registered(self) -> None:
+        """Đăng ký completion provider vào ExtensionHooks (không sửa logic extension LSP)."""
+        if self._provider_registered:
+            return
+        hooks = get_extension_hooks()
+        hooks.register_completions_provider(self._completion_provider)
+        self._provider_registered = True
+
+    def _completion_provider(self, prefix: str, language: str = "") -> List[Tuple[str, str]]:
+        items = self.get_completions(language=language, prefix=prefix)
+        return [(item, item) for item in items]
+
+    def auto_hook_all(self, async_fetch: bool = True) -> Dict[str, Dict[str, Any]]:
+        """Tự động hook toàn bộ ngôn ngữ có trong LSP_SERVER_REGISTRY."""
+        results = {}
+        for lang, src in list(self.registry.items()):
+            results[lang] = self.hook_language(lang, source=src, async_fetch=async_fetch)
+        return results
+
+    def get_completions(self, language: str, prefix: str = "", file_path: str = "",
+                        line: int = 0, character: int = 0, code: str = "") -> List[str]:
+        lang = (language or "").lower().strip()
+        if not lang:
+            return []
+
+        if lang not in self._hooked_info and lang in self.registry:
+            self.hook_language(lang, async_fetch=True)
+
+        results: List[str] = []
+        client = self._clients.get(lang)
+        if client:
+            results.extend(client.get_completions(file_path, line, character, code, language_id=lang))
+
+        repo_kws = self._repo_keywords.get(lang, [])
+        if repo_kws:
+            results.extend(repo_kws)
+
+        if prefix:
+            p_lower = prefix.lower()
+            results = [r for r in results if r.lower().startswith(p_lower)]
+
+        return list(dict.fromkeys(results))[:30]
+
+    def get_status(self) -> Dict[str, Dict[str, Any]]:
+        with self._lock:
+            return deepcopy(self._hooked_info)
+
+    def stop_all(self) -> None:
+        with self._lock:
+            for client in self._clients.values():
+                try:
+                    client.stop()
+                except Exception:
+                    pass
+            self._clients.clear()
+
+
+_lsp_auto_hook: Optional[LspServerAutoHook] = None
+
+
+def get_lsp_auto_hook() -> LspServerAutoHook:
+    """Lấy global instance của LspServerAutoHook."""
+    global _lsp_auto_hook
+    if _lsp_auto_hook is None:
+        _lsp_auto_hook = LspServerAutoHook(LSP_SERVER_REGISTRY)
+    return _lsp_auto_hook
+
+
+def hook_lsp_from_registry(language: Optional[str] = None, async_fetch: bool = True) -> Dict[str, Any]:
+    """Tự động hook LSP từ LSP_SERVER_REGISTRY (cho 1 ngôn ngữ hoặc toàn bộ)."""
+    manager = get_lsp_auto_hook()
+    if language:
+        return manager.hook_language(language, async_fetch=async_fetch)
+    return manager.auto_hook_all(async_fetch=async_fetch)
+
+
+# ═══════════════════════════════════════════════════════════════════════════
 # ADVANCED LSP & Syntax Suggestion System
 # ═══════════════════════════════════════════════════════════════════════════
 
@@ -1732,6 +2256,18 @@ def get_lsp_suggestions(language: str, prefix: str = "", code: str = "", cursor_
                     all_completions.extend([c[0] for c in completions])
             return [s for s in all_completions if s.startswith(prefix)] if prefix else all_completions
     
+    # Auto-hook LSP từ LSP_SERVER_REGISTRY (Server URL / GitHub Repo / Stdio)
+    if language and language.lower() in LSP_SERVER_REGISTRY:
+        lines_before = code[:cursor_pos].split('\n') if code else [""]
+        line_num = len(lines_before) - 1
+        char_pos = len(lines_before[-1])
+        auto_items = get_lsp_auto_hook().get_completions(
+            language=language, prefix=prefix, file_path=file_path,
+            line=line_num, character=char_pos, code=code
+        )
+        if auto_items:
+            return auto_items
+
     # Get from other completion providers
     return hooks.get_completions_from_providers(prefix, language)
 

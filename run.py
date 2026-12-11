@@ -1,3 +1,5 @@
+from PyQt5.QtWidgets import QPlainTextEdit
+from PyQt5.QtMultimedia import *
 from PyQt5.QtWidgets import *
 from PyQt5.QtCore import *
 from PyQt5.QtGui import *
@@ -16,8 +18,26 @@ from collections import defaultdict, Counter
 from marketplace_widget import MarketplaceWidget
 from core import *
 from lorem.lorem_gen import *
+import markdown
+import ctypes
+import subprocess
+import webbrowser
+import tempfile
+import html as html_module
+try:
+    import winreg
+except ImportError:
+    winreg = None
+from pefile import *
+from capstone import *
+try:
+    from keystone.keystone import Ks, KS_ARCH_X86, KS_MODE_32, KS_MODE_64, KS_ARCH_ARM, KS_MODE_ARM, KS_MODE_THUMB, KS_ARCH_ARM64, KS_MODE_LITTLE_ENDIAN, KS_ARCH_MIPS, KS_MODE_MIPS32
+except :
+    try:
+        from keystone import Ks, KS_ARCH_X86, KS_MODE_32, KS_MODE_64, KS_ARCH_ARM, KS_MODE_ARM, KS_MODE_THUMB, KS_ARCH_ARM64, KS_MODE_LITTLE_ENDIAN, KS_ARCH_MIPS, KS_MODE_MIPS32
+    except ImportError:
+        Ks = None
 _lorem_cache = gen_lorem()  # pre-generate lúc khởi động, đảm bảo tức thì khi dùng
-
 def _refresh_lorem_cache():
     """Regenerate lorem cache ngầm sau khi đã dùng, đảm bảo lần sau luôn tức thì."""
     global _lorem_cache
@@ -36,6 +56,20 @@ if hasattr(sys.stdout, 'reconfigure'):
 else:
     sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8', errors='replace')
     sys.stderr = io.TextIOWrapper(sys.stderr.buffer, encoding='utf-8', errors='replace')
+
+def get_vncode_config_dir() -> Path:
+    """Get VNCode config directory in %APPDATA%/VNCode/."""
+    appdata = os.environ.get("APPDATA", "")
+    if not appdata:
+        appdata = str(Path.home() / "AppData" / "Roaming")
+    config_dir = Path(appdata) / "VNCode"
+    config_dir.mkdir(parents=True, exist_ok=True)
+    return config_dir
+    
+def get_json_path():
+    """Get path to config_VNCode.json in %APPDATA%/VNCode/."""
+    return get_vncode_config_dir() / "config_VNCode.json"
+    
 
 def setup_logging():
     """Set up centralized logging to APPDATA/VNCode/logs/vncode.log"""
@@ -73,6 +107,174 @@ SYNTAX_INFO = {
 
 logger.info("2025 VNCORE LAB(alias of Nguyễn Trường Lâm)")
 
+# Danh sách trình duyệt phổ biến theo thứ tự ưu tiên
+POPULAR_BROWSER_SPECS = [
+    (
+        "Google Chrome",
+        ["chrome.exe", "google-chrome", "chromium", "chromium-browser"],
+        [r"Google\Chrome\Application\chrome.exe"],
+        ["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"],
+    ),
+    (
+        "Microsoft Edge",
+        ["msedge.exe", "microsoft-edge"],
+        [r"Microsoft\Edge\Application\msedge.exe"],
+        ["/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"],
+    ),
+    (
+        "Mozilla Firefox",
+        ["firefox.exe", "firefox"],
+        [r"Mozilla Firefox\firefox.exe"],
+        ["/Applications/Firefox.app/Contents/MacOS/firefox"],
+    ),
+    (
+        "Brave",
+        ["brave.exe", "brave-browser", "brave"],
+        [r"BraveSoftware\Brave-Browser\Application\brave.exe"],
+        ["/Applications/Brave Browser.app/Contents/MacOS/Brave Browser"],
+    ),
+    (
+        "Cốc Cốc",
+        ["browser.exe"],
+        [r"CocCoc\Browser\Application\browser.exe"],
+        ["/Applications/CocCoc.app/Contents/MacOS/CocCoc"],
+    ),
+    (
+        "Opera",
+        ["opera.exe", "launcher.exe", "opera"],
+        [
+            r"Opera\launcher.exe",
+            r"Opera\opera.exe",
+            r"Programs\Opera\opera.exe",
+            r"Programs\Opera\launcher.exe",
+            r"Programs\Opera GX\opera.exe",
+            r"Programs\Opera GX\launcher.exe",
+        ],
+        ["/Applications/Opera.app/Contents/MacOS/Opera"],
+    ),
+    (
+        "Vivaldi",
+        ["vivaldi.exe", "vivaldi"],
+        [r"Vivaldi\Application\vivaldi.exe"],
+        ["/Applications/Vivaldi.app/Contents/MacOS/Vivaldi"],
+    ),
+    (
+        "Safari",
+        ["safari"],
+        [],
+        ["/Applications/Safari.app/Contents/MacOS/Safari"],
+    ),
+]
+
+
+def _query_windows_app_path(exe_name: str):
+    """Tìm đường dẫn exe của trình duyệt từ Windows Registry App Paths."""
+    if winreg is None or os.name != "nt":
+        return None
+    subkey = rf"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\{exe_name}"
+    for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+        try:
+            with winreg.OpenKey(hive, subkey) as key:
+                val, _ = winreg.QueryValueEx(key, "")
+                if val:
+                    cleaned = str(val).strip().strip('"')
+                    if os.path.isfile(cleaned):
+                        return cleaned
+        except OSError:
+            continue
+    return None
+
+
+def detect_available_browsers():
+    """Phát hiện các trình duyệt web đã cài đặt, ưu tiên theo độ phổ biến."""
+    found = []
+    seen_paths = set()
+
+    def _add_if_valid(display_name: str, candidate: str):
+        if not candidate:
+            return
+        abs_path = os.path.abspath(candidate)
+        if not os.path.isfile(abs_path):
+            return
+        norm = os.path.normcase(abs_path)
+        if norm not in seen_paths:
+            seen_paths.add(norm)
+            found.append((display_name, abs_path))
+
+    win_roots = []
+    if os.name == "nt":
+        for env_key in ("PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA"):
+            root = os.environ.get(env_key)
+            if root and os.path.isdir(root):
+                win_roots.append(root)
+
+    for display_name, exe_names, win_rel_paths, mac_paths in POPULAR_BROWSER_SPECS:
+        # 1. Kiểm tra các thư mục cài đặt chuẩn trên Windows
+        for root in win_roots:
+            for rel in win_rel_paths:
+                _add_if_valid(display_name, os.path.join(root, rel))
+
+        # 2. Kiểm tra Windows Registry App Paths
+        for exe in exe_names:
+            reg_path = _query_windows_app_path(exe)
+            if reg_path:
+                if exe.lower() == "browser.exe" and "coccoc" not in reg_path.lower():
+                    continue
+                if exe.lower() == "launcher.exe" and "opera" not in reg_path.lower():
+                    continue
+                _add_if_valid(display_name, reg_path)
+
+        # 3. Kiểm tra biến môi trường PATH
+        for exe in exe_names:
+            which_path = shutil.which(exe)
+            if which_path:
+                if exe.lower() == "browser.exe" and "coccoc" not in which_path.lower():
+                    continue
+                if exe.lower() == "launcher.exe" and "opera" not in which_path.lower():
+                    continue
+                _add_if_valid(display_name, which_path)
+
+        # 4. Kiểm tra macOS /Applications
+        if sys.platform == "darwin":
+            for m_path in mac_paths:
+                _add_if_valid(display_name, m_path)
+
+    return found
+
+
+def select_web_browser(preferred_browser: str = "auto"):
+    """
+    Chọn trình duyệt web để đọc/chạy HTML, CSS, JavaScript.
+    Ưu tiên lựa chọn thủ công trong Settings; nếu để 'auto' hoặc đường dẫn không còn tồn tại
+    thì tự động ưu tiên các trình duyệt phổ biến hiện có trên hệ thống.
+    """
+    choice = (preferred_browser or "auto").strip()
+    available = detect_available_browsers()
+
+    if choice and choice.lower() != "auto":
+        if os.path.isfile(choice):
+            abs_choice = os.path.abspath(choice)
+            norm_choice = os.path.normcase(abs_choice)
+            for b_name, b_path in available:
+                if os.path.normcase(b_path) == norm_choice:
+                    return b_name, b_path
+            return os.path.basename(abs_choice), abs_choice
+
+        for b_name, b_path in available:
+            if b_name.lower() == choice.lower():
+                return b_name, b_path
+
+        which_path = shutil.which(choice)
+        if which_path:
+            return os.path.basename(which_path), os.path.abspath(which_path)
+
+        logger.warning(f"Trình duyệt '{choice}' không tìm thấy, chuyển sang tự động chọn.")
+
+    if available:
+        return available[0]
+
+    return "Default System Browser", None
+
 def resource_path(relative_path):
     """Trả về đường dẫn tuyệt đối đến resource, hoạt động cả khi chạy script lẫn khi build exe (PyInstaller)."""
     base = getattr(sys, '_MEIPASS', Path(__file__).parent)
@@ -101,6 +303,1459 @@ class RenameDialog(QDialog):
     def get_new_name(self):
         return self.line_edit.text()
 
+DEFAULT_MARKDOWN_HEADER = """
+<style>
+    body {
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+        font-size: 14px;
+        line-height: 1.6;
+        color: #c9d1d9;
+        background-color: #0d1117;
+        padding: 12px 16px;
+    }
+    h1, h2, h3, h4, h5, h6 {
+        color: #58a6ff;
+        border-bottom: 1px solid #21262d;
+        padding-bottom: 0.3em;
+        margin-top: 20px;
+        margin-bottom: 12px;
+    }
+    h1 { font-size: 1.8em; }
+    h2 { font-size: 1.4em; }
+    h3 { font-size: 1.2em; }
+    code {
+        background-color: #161b22;
+        padding: 0.2em 0.4em;
+        border-radius: 6px;
+        font-family: Consolas, monospace;
+        font-size: 90%;
+        color: #f0883e;
+    }
+    pre {
+        background-color: #161b22;
+        padding: 14px;
+        overflow: auto;
+        border-radius: 6px;
+        border: 1px solid #30363d;
+    }
+    pre code {
+        background-color: transparent;
+        padding: 0;
+        color: #c9d1d9;
+    }
+    blockquote {
+        border-left: 0.25em solid #388bfd;
+        color: #8b949e;
+        padding: 0 1em;
+        margin: 0;
+    }
+    table {
+        border-collapse: collapse;
+        width: 100%;
+        margin: 14px 0;
+    }
+    th, td {
+        border: 1px solid #30363d;
+        padding: 6px 13px;
+    }
+    th {
+        background-color: #161b22;
+    }
+    tr:nth-child(2n) {
+        background-color: #161b22;
+    }
+    a {
+        color: #58a6ff;
+        text-decoration: none;
+    }
+    hr {
+        height: 0.25em;
+        padding: 0;
+        margin: 24px 0;
+        background-color: #30363d;
+        border: 0;
+    }
+    ul, ol {
+        padding-left: 2em;
+    }
+</style>
+"""
+
+class MarkDownEditor(QSplitter):
+    textChanged = pyqtSignal()
+    cursorPositionChanged = pyqtSignal()
+
+    def __init__(self, editor=None, filename: str = None, parent=None):
+        super().__init__(Qt.Horizontal, parent)
+        self.filename = filename
+        self.section_code = editor if editor is not None else QTextEdit()
+        self.section_review = QTextBrowser(self)
+        self.section_review.setOpenExternalLinks(True)
+        self.section_review.setStyleSheet("""
+            QTextBrowser {
+                background-color: #0d1117;
+                color: #c9d1d9;
+                border: none;
+                padding: 12px;
+                selection-background-color: #264f78;
+            }
+        """)
+
+        # Add code editor (left) and preview (right) directly to QSplitter
+        self.addWidget(self.section_code)
+        self.addWidget(self.section_review)
+        self.setSizes([500, 500])
+        self.setStyleSheet("""
+            QSplitter::handle {
+                background-color: #2b2b2b;
+                width: 3px;
+            }
+            QSplitter::handle:hover {
+                background-color: #007acc;
+            }
+        """)
+
+        # Scroll synchronization (proportional with loop guard)
+        self._syncing_scroll = False
+        self.section_code.verticalScrollBar().valueChanged.connect(self._sync_scroll_code_to_review)
+        self.section_review.verticalScrollBar().valueChanged.connect(self._sync_scroll_review_to_code)
+
+        # Connect textChanged and cursorPositionChanged from inner editor
+        self.section_code.textChanged.connect(self._on_code_text_changed)
+        if hasattr(self.section_code, 'cursorPositionChanged'):
+            self.section_code.cursorPositionChanged.connect(self.cursorPositionChanged.emit)
+
+        # Debounced markdown render timer
+        self.t1 = QTimer(self)
+        self.t1.setSingleShot(True)
+        self.t1.setInterval(250)
+        self.t1.timeout.connect(self.update_markdown)
+
+        # If filename was provided and editor is empty, load content
+        if self.filename and os.path.exists(self.filename) and not self.section_code.toPlainText():
+            try:
+                with open(self.filename, "r", encoding='utf-8') as f:
+                    self.section_code.setPlainText(f.read())
+            except Exception as e:
+                logger.error(f"Error loading markdown file {self.filename}: {e}")
+
+        # Initial render
+        self.update_markdown()
+
+    def _sync_scroll_code_to_review(self):
+        if self._syncing_scroll:
+            return
+        self._syncing_scroll = True
+        try:
+            sb_code = self.section_code.verticalScrollBar()
+            sb_rev = self.section_review.verticalScrollBar()
+            if sb_code.maximum() > 0:
+                ratio = sb_code.value() / sb_code.maximum()
+                sb_rev.setValue(int(ratio * sb_rev.maximum()))
+        finally:
+            self._syncing_scroll = False
+
+    def _sync_scroll_review_to_code(self):
+        if self._syncing_scroll:
+            return
+        self._syncing_scroll = True
+        try:
+            sb_code = self.section_code.verticalScrollBar()
+            sb_rev = self.section_review.verticalScrollBar()
+            if sb_rev.maximum() > 0:
+                ratio = sb_rev.value() / sb_rev.maximum()
+                sb_code.setValue(int(ratio * sb_code.maximum()))
+        finally:
+            self._syncing_scroll = False
+
+    def _on_code_text_changed(self):
+        self.t1.start()
+        self.textChanged.emit()
+
+    def update_markdown(self) -> None:
+        """Render markdown to HTML preview"""
+        text = self.section_code.toPlainText()
+        try:
+            p = markdown.markdown(text, extensions=['tables', 'fenced_code', 'nl2br', 'sane_lists'])
+        except Exception as e:
+            self.t1.stop()
+            self.section_review.setHtml(f"<h3 style='color: #f85149; font-family: sans-serif;'>Lỗi parsing Markdown</h3><p style='color: #8b949e;'>{e}</p>")
+            return
+
+        header = DEFAULT_MARKDOWN_HEADER
+        try:
+            p_json = get_json_path()
+            if p_json.exists():
+                with open(p_json, "r", encoding='utf-8') as f:
+                    cfg = json.load(f)
+                    custom_header = cfg.get("header_markdown")
+                    if custom_header and custom_header.strip():
+                        header = custom_header
+        except Exception:
+            pass
+
+        html_text = f"""<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+{header}
+</head>
+<body>
+{p}
+</body>
+</html>"""
+        self.section_review.setHtml(html_text)
+
+    # Delegated methods so MarkDownEditor behaves as an editor widget
+    def toPlainText(self) -> str:
+        return self.section_code.toPlainText()
+
+    def setPlainText(self, text: str) -> None:
+        self.section_code.setPlainText(text)
+        self.update_markdown()
+
+    def textCursor(self) -> QTextCursor:
+        return self.section_code.textCursor()
+
+    def setTextCursor(self, cursor: QTextCursor) -> None:
+        self.section_code.setTextCursor(cursor)
+
+    def selectAll(self) -> None:
+        self.section_code.selectAll()
+
+    def document(self) -> QTextDocument:
+        return self.section_code.document()
+
+    def setFocus(self) -> None:
+        self.section_code.setFocus()
+
+    def ensureCursorVisible(self) -> None:
+        if hasattr(self.section_code, 'ensureCursorVisible'):
+            self.section_code.ensureCursorVisible()
+
+    def copy(self) -> None:
+        self.section_code.copy()
+
+    def cut(self) -> None:
+        self.section_code.cut()
+
+    def paste(self) -> None:
+        self.section_code.paste()
+
+    def undo(self) -> None:
+        if hasattr(self.section_code, 'undo'):
+            self.section_code.undo()
+
+    def redo(self) -> None:
+        if hasattr(self.section_code, 'redo'):
+            self.section_code.redo()
+
+    def setProperty(self, name, value):
+        super().setProperty(name, value)
+        if hasattr(self, 'section_code') and self.section_code is not None:
+            self.section_code.setProperty(name, value)
+
+# ==============================================================================
+# NON-CODE EDITOR EXCEPTIONS & ARCHITECTURE
+# ==============================================================================
+
+class NonCodeEditorError(Exception):
+    """Ngoại lệ cơ sở cho các editor không phải code (Non-code editors)."""
+    pass
+
+class UnsupportedEditorError(NonCodeEditorError):
+    """Ngoại lệ khi định dạng file chưa có editor hỗ trợ."""
+    pass
+
+class EditorInitializationError(NonCodeEditorError):
+    """Ngoại lệ khi khởi tạo editor thất bại (file hỏng, lỗi render, v.v.)."""
+    pass
+
+
+class ImageViewer(QGraphicsView):
+    """QGraphicsView hỗ trợ xem ảnh, kéo rê (Pan) và phóng to/thu nhỏ (Zoom) bằng con lăn chuột."""
+    def __init__(self, scene, parent=None):
+        super().__init__(scene, parent)
+        self.setAlignment(Qt.AlignCenter)
+        self.setRenderHints(QPainter.Antialiasing | QPainter.SmoothPixmapTransform)
+        self.setDragMode(QGraphicsView.ScrollHandDrag)
+        self.setTransformationAnchor(QGraphicsView.AnchorUnderMouse)
+        self.setResizeAnchor(QGraphicsView.AnchorUnderMouse)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self.setStyleSheet("background-color: #181818; border: none;")
+
+    def wheelEvent(self, event):
+        zoom_factor = 1.15
+        if event.angleDelta().y() > 0:
+            self.scale(zoom_factor, zoom_factor)
+        else:
+            self.scale(1.0 / zoom_factor, 1.0 / zoom_factor)
+
+class AsmCodeEditor(QPlainTextEdit):
+    """Trình soạn thảo ASM hỗ trợ phát hiện khi người dùng kết thúc dòng (Enter) để kích hoạt cập nhật Hex."""
+    def __init__(self, on_line_finished=None, parent=None):
+        super().__init__(parent)
+        self.on_line_finished = on_line_finished
+
+    def keyPressEvent(self, event):
+        super().keyPressEvent(event)
+        if event.key() in (Qt.Key_Return, Qt.Key_Enter):
+            if self.on_line_finished:
+                self.on_line_finished()
+
+
+class B2_ASM_C_CPP(QWidget):
+    """
+    Trình xem và sửa đổi mã nhị phân dạng Hex & ASM cho VNCode.
+    Hỗ trợ:
+    1. Cột đọc mã Hex có Offset (00000000) và Cột ASCII (Decoded text).
+    2. Cột dịch ngược (Disassembly) sang mã ASM và cho phép code/chỉnh sửa trực tiếp.
+    3. Khi sửa/gõ xong dòng ASM -> Tự động assemble sang mã máy -> Cập nhật cột Hex/ASCII.
+    4. Tự động lưu vào file nhị phân nếu Auto-Save bật, hoặc lưu thủ công khi Save thông thường (Ctrl+S).
+    5. Sao lưu an toàn (.blk) và hỗ trợ Recovery khôi phục nguyên trạng từ file .blk cùng tên.
+    """
+    def __init__(self, *args, **kwargs):
+        parent = kwargs.pop("parent", None)
+        path = kwargs.pop("path", "")
+        if args:
+            if isinstance(args[0], QWidget) or args[0] is None:
+                parent = args[0]
+                if len(args) > 1:
+                    path = args[1]
+            else:
+                path = str(args[0])
+                if len(args) > 1 and (isinstance(args[1], QWidget) or args[1] is None):
+                    parent = args[1]
+        super().__init__(parent)
+        self.path = path or ""
+        self.ext = os.path.splitext(self.path)[1].lower() if self.path else ""
+        self.is_binary = True
+        self.is_code_editor = False
+        self.raw_data = b""
+        self.max_bytes = 2 * 1024 * 1024  # Giới hạn 2MB đọc hex tức thì
+        self.is_dirty = False
+        self._is_updating = False
+
+        if self.path:
+            self.setProperty("file_path", os.path.abspath(self.path))
+            self.file_info = QFileInfo(self.path)
+        else:
+            self.file_info = None
+
+        # Timer debounce cho việc gõ ASM
+        self.asm_debounce_timer = QTimer(self)
+        self.asm_debounce_timer.setSingleShot(True)
+        self.asm_debounce_timer.setInterval(400)
+        self.asm_debounce_timer.timeout.connect(self._on_asm_line_finished)
+
+        self._init_ui()
+        if self.path and os.path.exists(self.path):
+            self.load_hex_data()
+            self.write_safe()
+            self.load_disassembly()
+
+    def _init_ui(self):
+        self.main_layout = QVBoxLayout(self)
+        self.main_layout.setContentsMargins(8, 8, 8, 8)
+        self.main_layout.setSpacing(6)
+
+        # Thanh header thông tin file và công cụ nhanh
+        self.header_layout = QHBoxLayout()
+        icon_unknow_path = resource_path("icon/icon_L/icon_languese_unknow.png")
+        if os.path.exists(icon_unknow_path):
+            self.lbl_file_icon = QLabel()
+            pix = QPixmap(icon_unknow_path).scaled(18, 18, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+            self.lbl_file_icon.setPixmap(pix)
+            self.header_layout.addWidget(self.lbl_file_icon)
+        title_text = self.file_info.fileName() if self.file_info else "Chưa mở file"
+        self.lbl_info = QLabel(f"<b>File:</b> {title_text}")
+        self.lbl_info.setStyleSheet("color: #9cdcfe; font-size: 12px;")
+        self.header_layout.addWidget(self.lbl_info)
+        self.header_layout.addStretch()
+
+        self.btn_quick_recovery = QPushButton("🔄 Khôi phục gốc (.blk)")
+        self.btn_quick_recovery.setStyleSheet("""
+            QPushButton {
+                background-color: #2d2d2d;
+                color: #cccccc;
+                border: 1px solid #3c3c3c;
+                border-radius: 4px;
+                padding: 3px 10px;
+                font-size: 11px;
+            }
+            QPushButton:hover {
+                background-color: #0e639c;
+                color: #ffffff;
+            }
+        """)
+        self.btn_quick_recovery.clicked.connect(self.recovery_from_blk)
+        self.header_layout.addWidget(self.btn_quick_recovery)
+
+        self.main_layout.addLayout(self.header_layout)
+
+        # Cấu hình font Monospace cho cả 3 cột để căn thẳng hàng tuyệt đối
+        font_mono = QFont("Consolas", 10)
+        font_mono.setStyleHint(QFont.Monospace)
+
+        # 1. CỘT ĐỌC MÃ HEX CÓ OFFSET
+        self.panel_hex = QWidget()
+        layout_hex_col = QVBoxLayout(self.panel_hex)
+        layout_hex_col.setContentsMargins(0, 0, 0, 0)
+        layout_hex_col.setSpacing(3)
+        self.lbl_hex_header = QLabel("Offset (h)   00 01 02 03 04 05 06 07  08 09 0A 0B 0C 0D 0E 0F")
+        self.lbl_hex_header.setFont(font_mono)
+        self.lbl_hex_header.setStyleSheet("""
+            color: #569cd6;
+            font-weight: bold;
+            background-color: #252526;
+            padding: 4px 6px;
+            border: 1px solid #333333;
+            border-radius: 3px;
+        """)
+        layout_hex_col.addWidget(self.lbl_hex_header)
+
+        self.text_hex_original = QPlainTextEdit()
+        self.text_hex_original.setReadOnly(True)
+        self.text_hex_original.setFont(font_mono)
+        self.text_hex_original.setLineWrapMode(QPlainTextEdit.NoWrap)
+        self.text_hex_original.setStyleSheet("""
+            QPlainTextEdit {
+                background-color: #1e1e1e;
+                color: #dcdcdc;
+                border: 1px solid #333333;
+                border-radius: 4px;
+                padding: 4px;
+                selection-background-color: #264f78;
+            }
+        """)
+        layout_hex_col.addWidget(self.text_hex_original)
+
+        # 2. CỘT ASCII
+        self.panel_ascii = QWidget()
+        layout_ascii_col = QVBoxLayout(self.panel_ascii)
+        layout_ascii_col.setContentsMargins(0, 0, 0, 0)
+        layout_ascii_col.setSpacing(3)
+        self.lbl_ascii_header = QLabel("Decoded text (ASCII)")
+        self.lbl_ascii_header.setFont(font_mono)
+        self.lbl_ascii_header.setStyleSheet("""
+            color: #569cd6;
+            font-weight: bold;
+            background-color: #252526;
+            padding: 4px 6px;
+            border: 1px solid #333333;
+            border-radius: 3px;
+        """)
+        layout_ascii_col.addWidget(self.lbl_ascii_header)
+
+        self.text_hex_ascii = QPlainTextEdit()
+        self.text_hex_ascii.setReadOnly(True)
+        self.text_hex_ascii.setFont(font_mono)
+        self.text_hex_ascii.setLineWrapMode(QPlainTextEdit.NoWrap)
+        self.text_hex_ascii.setStyleSheet("""
+            QPlainTextEdit {
+                background-color: #1e1e1e;
+                color: #4ec9b0;
+                border: 1px solid #333333;
+                border-radius: 4px;
+                padding: 4px;
+                selection-background-color: #264f78;
+            }
+        """)
+        layout_ascii_col.addWidget(self.text_hex_ascii)
+
+        # Đồng bộ thanh cuộn giữa cột Hex và cột ASCII
+        self.text_hex_original.verticalScrollBar().valueChanged.connect(self.text_hex_ascii.verticalScrollBar().setValue)
+        self.text_hex_ascii.verticalScrollBar().valueChanged.connect(self.text_hex_original.verticalScrollBar().setValue)
+
+        # 3. CỘT ASM DISASSEMBLY & EDITOR
+        self.panel_asm = QWidget()
+        layout_asm_col = QVBoxLayout(self.panel_asm)
+        layout_asm_col.setContentsMargins(0, 0, 0, 0)
+        layout_asm_col.setSpacing(3)
+
+        asm_header_row = QHBoxLayout()
+        self.lbl_asm_header = QLabel("Mã hợp ngữ (ASM) - Chỉnh sửa")
+        self.lbl_asm_header.setFont(font_mono)
+        self.lbl_asm_header.setStyleSheet("""
+            color: #dcdcaa;
+            font-weight: bold;
+            background-color: #252526;
+            padding: 4px 6px;
+            border: 1px solid #333333;
+            border-radius: 3px;
+        """)
+        asm_header_row.addWidget(self.lbl_asm_header, 1)
+
+        self.combo_arch = QComboBox()
+        self.combo_arch.addItems([
+            "x86_64 / AMD64 (64-bit)",
+            "x86 (32-bit)",
+            "ARM (32-bit)",
+            "ARM64 / AArch64",
+            "MIPS (32-bit)"
+        ])
+        # Đặt kiến trúc mặc định theo hệ thống
+        proc_arch = str(os.getenv("PROCESSOR_ARCHITECTURE", "")).lower()
+        if "arm64" in proc_arch:
+            self.combo_arch.setCurrentIndex(3)
+        elif "arm" in proc_arch:
+            self.combo_arch.setCurrentIndex(2)
+        elif "x86" in proc_arch and "64" not in proc_arch and proc_arch != "amd64":
+            self.combo_arch.setCurrentIndex(1)
+        else:
+            self.combo_arch.setCurrentIndex(0)
+
+        self.combo_arch.setStyleSheet("""
+            QComboBox {
+                background-color: #252526;
+                color: #cccccc;
+                border: 1px solid #333333;
+                border-radius: 3px;
+                padding: 2px 6px;
+                font-size: 11px;
+            }
+        """)
+        self.combo_arch.currentIndexChanged.connect(lambda: self.load_disassembly())
+        asm_header_row.addWidget(self.combo_arch)
+
+        self.btn_redisasm = QPushButton("🔄 Dịch lại")
+        self.btn_redisasm.setToolTip("Dịch ngược lại mã máy hiện tại thành ASM")
+        self.btn_redisasm.setStyleSheet("""
+            QPushButton {
+                background-color: #252526;
+                color: #cccccc;
+                border: 1px solid #333333;
+                border-radius: 3px;
+                padding: 2px 8px;
+                font-size: 11px;
+            }
+            QPushButton:hover {
+                background-color: #0e639c;
+                color: #ffffff;
+            }
+        """)
+        self.btn_redisasm.clicked.connect(self.load_disassembly)
+        asm_header_row.addWidget(self.btn_redisasm)
+
+        layout_asm_col.addLayout(asm_header_row)
+
+        self.section_code_dicompiled = AsmCodeEditor(on_line_finished=self._on_asm_line_finished)
+        self.section_code_dicompiled.setFont(font_mono)
+        self.section_code_dicompiled.setLineWrapMode(QPlainTextEdit.NoWrap)
+        self.section_code_dicompiled.setStyleSheet("""
+            QPlainTextEdit {
+                background-color: #1e1e1e;
+                color: #9cdcfe;
+                border: 1px solid #333333;
+                border-radius: 4px;
+                padding: 4px;
+                selection-background-color: #264f78;
+            }
+        """)
+        self.section_code_dicompiled.textChanged.connect(self._on_asm_text_changed)
+        layout_asm_col.addWidget(self.section_code_dicompiled, 1)
+
+        self.lbl_asm_status = QLabel("Nhập lệnh ASM và nhấn Enter để tự động cập nhật Hex.")
+        self.lbl_asm_status.setStyleSheet("color: #858585; font-size: 11px;")
+        layout_asm_col.addWidget(self.lbl_asm_status)
+
+        # Splitter cho phép người dùng kéo giãn linh hoạt tỷ lệ 3 cột
+        self.splitter = QSplitter(Qt.Horizontal)
+        self.splitter.addWidget(self.panel_hex)
+        self.splitter.addWidget(self.panel_ascii)
+        self.splitter.addWidget(self.panel_asm)
+        self.splitter.setStretchFactor(0, 3)
+        self.splitter.setStretchFactor(1, 1)
+        self.splitter.setStretchFactor(2, 3)
+
+        self.layout_hex_original = QHBoxLayout()
+        self.layout_hex_original.setContentsMargins(0, 0, 0, 0)
+        self.layout_hex_original.addWidget(self.splitter)
+        self.main_layout.addLayout(self.layout_hex_original, 1)
+
+    def check_and_create_folder_blank(self) -> str:
+        folder_dir = os.path.join(str(get_vncode_config_dir()), "blank")
+        if not (os.path.isdir(folder_dir) or os.path.exists(folder_dir)):
+            os.makedirs(folder_dir, exist_ok=True)
+        return folder_dir
+
+    def get_capstone_arch(self, arch_name: str):
+        mapping = {
+            "x86_64 / AMD64 (64-bit)": (CS_ARCH_X86, CS_MODE_64),
+            "x86 (32-bit)": (CS_ARCH_X86, CS_MODE_32),
+            "ARM (32-bit)": (CS_ARCH_ARM, CS_MODE_ARM),
+            "ARM64 / AArch64": (CS_ARCH_ARM64, CS_MODE_ARM),
+            "MIPS (32-bit)": (CS_ARCH_MIPS, CS_MODE_MIPS32),
+        }
+        return mapping.get(arch_name, (CS_ARCH_X86, CS_MODE_64))
+
+    def get_keystone_arch(self, arch_name: str):
+        if Ks is None:
+            return None, None
+        mapping = {
+            "x86_64 / AMD64 (64-bit)": (KS_ARCH_X86, KS_MODE_64),
+            "x86 (32-bit)": (KS_ARCH_X86, KS_MODE_32),
+            "ARM (32-bit)": (KS_ARCH_ARM, KS_MODE_ARM),
+            "ARM64 / AArch64": (KS_ARCH_ARM64, KS_MODE_LITTLE_ENDIAN),
+            "MIPS (32-bit)": (KS_ARCH_MIPS, KS_MODE_MIPS32),
+        }
+        return mapping.get(arch_name, (KS_ARCH_X86, KS_MODE_64))
+
+    def load_disassembly(self):
+        """Dịch ngược mã máy nhị phân sang mã ASM (Capstone)"""
+        if not self.raw_data:
+            self._is_updating = True
+            try:
+                self.section_code_dicompiled.setPlainText("")
+            finally:
+                self._is_updating = False
+            return
+
+        arch_name = self.combo_arch.currentText()
+        cs_arch, cs_mode = self.get_capstone_arch(arch_name)
+        try:
+            cs = Cs(cs_arch, cs_mode)
+            cs.detail = False
+
+            limit = min(len(self.raw_data), 64 * 1024)
+            data = self.raw_data[:limit]
+
+            asm_lines = []
+            offset = 0
+            base_addr = 0x1000
+
+            while offset < len(data):
+                disasm_gen = cs.disasm(data[offset:], base_addr + offset, count=1)
+                insn = next(disasm_gen, None)
+                if insn:
+                    asm_lines.append(f"{insn.mnemonic} {insn.op_str}".strip())
+                    offset += insn.size
+                else:
+                    asm_lines.append(f".byte 0x{data[offset]:02x}")
+                    offset += 1
+
+            self._is_updating = True
+            try:
+                self.section_code_dicompiled.setPlainText("\n".join(asm_lines))
+            finally:
+                self._is_updating = False
+
+            trunc_note = f" (giới hạn {limit:,} bytes đầu)" if limit < len(self.raw_data) else ""
+            self.lbl_asm_status.setText(f"Đã dịch {len(asm_lines):,} dòng lệnh ASM{trunc_note}")
+            self.lbl_asm_status.setStyleSheet("color: #858585; font-size: 11px;")
+        except Exception as e:
+            logger.error(f"Lỗi disassembly: {e}")
+            self.lbl_asm_status.setText(f"Lỗi disassembly: {e}")
+            self.lbl_asm_status.setStyleSheet("color: #f14c4c; font-size: 11px;")
+
+    def _on_asm_text_changed(self):
+        if not self._is_updating:
+            self.asm_debounce_timer.start()
+
+    @staticmethod
+    def preprocess_asm(code: str) -> str:
+        """Hỗ trợ cả db/DB (Intel) lẫn .byte (GNU) cho Keystone"""
+        lines = []
+        for line in code.splitlines():
+            trimmed = line.strip()
+            if not trimmed or trimmed.startswith(";") or trimmed.startswith("//"):
+                continue
+            m = re.match(r'^(?:db|DB)\s+(.+)$', trimmed)
+            if m:
+                lines.append(f".byte {m.group(1)}")
+            else:
+                lines.append(trimmed)
+        return "\n".join(lines)
+
+    def _on_asm_line_finished(self):
+        """Khi code xong 1 dòng ASM: dịch ASM -> mã máy -> cập nhật cột Hex & ASCII -> lưu vào binary nếu bật auto save."""
+        if self._is_updating:
+            return
+
+        asm_code = self.section_code_dicompiled.toPlainText().strip()
+        if not asm_code:
+            return
+
+        if Ks is None:
+            self.lbl_asm_status.setText("⚠️ Thư viện keystone-engine chưa được cài đặt")
+            self.lbl_asm_status.setStyleSheet("color: #f14c4c; font-size: 11px;")
+            return
+
+        arch_name = self.combo_arch.currentText()
+        ks_arch, ks_mode = self.get_keystone_arch(arch_name)
+        if not ks_arch:
+            self.lbl_asm_status.setText(f"⚠️ Chưa hỗ trợ assemble kiến trúc '{arch_name}'")
+            self.lbl_asm_status.setStyleSheet("color: #ce9178; font-size: 11px;")
+            return
+
+        try:
+            ks = Ks(ks_arch, ks_mode)
+            clean_asm = self.preprocess_asm(asm_code)
+            encoding, count = ks.asm(clean_asm)
+            if encoding:
+                new_bytes = bytes(encoding)
+                self.raw_data = new_bytes
+                self._update_hex_and_ascii_views()
+
+                if self.is_auto_save_active():
+                    self.save_binary_file()
+                    self.lbl_asm_status.setText(f"✅ Đã biên dịch {count} lệnh & Tự động lưu ({len(new_bytes):,} bytes)")
+                    self.lbl_asm_status.setStyleSheet("color: #4ec9b0; font-size: 11px;")
+                else:
+                    self.is_dirty = True
+                    self.lbl_asm_status.setText(f"✅ Đã cập nhật Hex ({len(new_bytes):,} bytes - Nhấn Ctrl+S để lưu)")
+                    self.lbl_asm_status.setStyleSheet("color: #dcdcaa; font-size: 11px;")
+        except Exception as e:
+            self.lbl_asm_status.setText(f"⚠️ Lỗi cú pháp ASM: {e}(có thể bỏ qua nếu code chưa xong)")
+            self.lbl_asm_status.setStyleSheet("color: #f14c4c; font-size: 11px;")
+
+    def is_auto_save_active(self) -> bool:
+        """Kiểm tra xem chế độ Auto Save của ứng dụng có đang bật không"""
+        win = self.window()
+        if hasattr(win, "auto_save_enabled"):
+            return getattr(win, "auto_save_enabled", False)
+        try:
+            path_json = get_json_path()
+            if path_json.exists():
+                with open(path_json, "r", encoding="utf-8") as f:
+                    return json.load(f).get("auto_save", False)
+        except Exception:
+            pass
+        return False
+
+    def save_binary_file(self):
+        """Lưu dữ liệu nhị phân thô hiện tại vào file trên ổ đĩa"""
+        if not self.path:
+            return
+        try:
+            with open(self.path, "wb") as f:
+                f.write(self.raw_data)
+            self.is_dirty = False
+            if hasattr(self, "file_info") and self.file_info:
+                self.file_info.refresh()
+                sz = len(self.raw_data)
+                ext_name = self.ext.upper() if self.ext else "BINARY"
+                self.lbl_info.setText(f"🖹 <b>File:</b> {self.file_info.fileName()} | <b>Kích thước:</b> {sz:,} bytes | <b>Định dạng:</b> {ext_name}")
+            logger.info(f"Đã lưu file nhị phân thành công: {self.path}")
+        except Exception as e:
+            logger.error(f"Lỗi khi lưu file nhị phân '{self.path}': {e}")
+            QMessageBox.critical(self, "Lỗi lưu file", f"Không thể lưu file nhị phân: {e}")
+
+    def recovery_from_blk(self, silent: bool = False) -> bool:
+        """Khôi phục lại file nhị phân theo nội dung trong file .blk cùng tên đã lưu trong blank/"""
+        folder_dir = self.check_and_create_folder_blank()
+        file_name = os.path.basename(self.path)
+        self.file_path_safe = os.path.join(folder_dir, f"{file_name}.blk")
+
+        if not os.path.exists(self.file_path_safe):
+            if not silent:
+                QMessageBox.warning(
+                    self, "Không tìm thấy bản lưu phục hồi",
+                    f"Không tìm thấy file sao lưu phục hồi (.blk) cho file này tại:\n{self.file_path_safe}"
+                )
+            return False
+
+        try:
+            with open(self.file_path_safe, "rb") as f:
+                backup_data = f.read()
+
+            self.raw_data = backup_data
+            # Ghi đè lại nội dung vào file binary chính
+            with open(self.path, "wb") as f:
+                f.write(self.raw_data)
+
+            # Cập nhật lại Hex, ASCII và nạp lại ASM
+            self._update_hex_and_ascii_views()
+            self.load_disassembly()
+            self.is_dirty = False
+
+            self.lbl_asm_status.setText(f"🔄 Đã khôi phục hoàn toàn từ {file_name}.blk ({len(backup_data):,} bytes)")
+            self.lbl_asm_status.setStyleSheet("color: #4ec9b0; font-size: 11px;")
+
+            if not silent:
+                QMessageBox.information(
+                    self, "Khôi phục thành công",
+                    f"Đã khôi phục dữ liệu nhị phân thành công từ file backup:\n{self.file_path_safe}"
+                )
+            return True
+        except Exception as e:
+            logger.error(f"Lỗi khôi phục từ '{self.file_path_safe}': {e}")
+            if not silent:
+                QMessageBox.critical(self, "Lỗi khôi phục", f"Không thể khôi phục file: {e}")
+            return False
+
+    def get_hex_text(self):
+        if not self.path or not os.path.exists(self.path):
+            return "", ""
+        try:
+            with open(self.path, "rb") as f:
+                self.raw_data = f.read(self.max_bytes)
+        except Exception as e:
+            logger.error(f"Lỗi đọc file nhị phân '{self.path}': {e}")
+            return "", ""
+
+        return self._format_hex_and_ascii(self.raw_data)
+
+    def _format_hex_and_ascii(self, data: bytes):
+        hex_lines = []
+        ascii_lines = []
+        chunk_size = 16
+
+        for offset in range(0, len(data), chunk_size):
+            chunk = data[offset:offset + chunk_size]
+            offset_str = f"{offset:08X}"
+            hex_part1 = " ".join(f"{b:02X}" for b in chunk[:8])
+            hex_part2 = " ".join(f"{b:02X}" for b in chunk[8:])
+            hex_bytes_str = f"{hex_part1}  {hex_part2}" if hex_part2 else hex_part1
+            hex_lines.append(f"{offset_str}  {hex_bytes_str:<48}")
+            ascii_str = "".join(chr(b) if 32 <= b <= 126 else "." for b in chunk)
+            ascii_lines.append(ascii_str)
+
+        return "\n".join(hex_lines), "\n".join(ascii_lines)
+
+    def _update_hex_and_ascii_views(self):
+        """Cập nhật hiển thị cột Hex và cột ASCII từ self.raw_data"""
+        hex_text, ascii_text = self._format_hex_and_ascii(self.raw_data)
+        self.text_hex_original.setPlainText(hex_text)
+        self.text_hex_ascii.setPlainText(ascii_text)
+        if self.file_info:
+            sz = len(self.raw_data)
+            ext_name = self.ext.upper() if self.ext else "BINARY"
+            self.lbl_info.setText(f"🖹 <b>File:</b> {self.file_info.fileName()} | <b>Kích thước:</b> {sz:,} bytes | <b>Định dạng:</b> {ext_name}")
+
+    def load_hex_data(self):
+        hex_text, ascii_text = self.get_hex_text()
+        self.text_hex_original.setPlainText(hex_text)
+        self.text_hex_ascii.setPlainText(ascii_text)
+        if self.file_info:
+            sz = self.file_info.size()
+            ext_name = self.ext.upper() if self.ext else "BINARY"
+            self.lbl_info.setText(f"🖹 <b>File:</b> {self.file_info.fileName()} | <b>Kích thước:</b> {sz:,} bytes | <b>Định dạng:</b> {ext_name}")
+
+    def write_safe(self):
+        """Tạo bản sao lưu ban đầu nguyên vẹn vào blank/<file_name>.blk để phục vụ Recovery"""
+        if not self.path or not os.path.exists(self.path):
+            return
+        try:
+            folder_dir = self.check_and_create_folder_blank()
+            file_name = os.path.basename(self.path)
+            self.file_path_safe = os.path.join(folder_dir, f"{file_name}.blk")
+            # Chỉ ghi bản sao lưu nếu chưa tồn tại, giữ nguyên trạng file gốc
+            if not os.path.exists(self.file_path_safe):
+                with open(self.file_path_safe, "wb") as f:
+                    f.write(self.raw_data)
+                logger.info(f"Đã tạo bản sao lưu ban đầu: {self.file_path_safe}")
+        except Exception as e:
+            logger.error(f"Lỗi safe-write cho '{self.path}': {e}")
+
+    # CÁC PHƯƠNG THỨC PHÒNG THỦ TƯƠNG THÍCH HỆ THỐNG TAB & TEXT EDITOR CỦA VNCODE
+    def toPlainText(self) -> str:
+        return self.section_code_dicompiled.toPlainText() if hasattr(self, 'section_code_dicompiled') else self.text_hex_original.toPlainText()
+
+    def setPlainText(self, text: str) -> None:
+        pass
+
+    def textCursor(self):
+        return self.section_code_dicompiled.textCursor() if hasattr(self, 'section_code_dicompiled') else self.text_hex_original.textCursor()
+
+    def selectAll(self) -> None:
+        if hasattr(self, 'section_code_dicompiled') and self.section_code_dicompiled.hasFocus():
+            self.section_code_dicompiled.selectAll()
+        else:
+            self.text_hex_original.selectAll()
+
+    def is_binary_editor(self) -> bool:
+        return True
+
+    def get_status_info(self) -> str:
+        return f"Hex & ASM Editor: {len(self.raw_data):,} bytes"
+
+class Web_editor(QWidget):
+    def __init__(self, parent):
+        super().__init__(parent)
+
+class Image_editor(QWidget):
+    """
+    Trình xem và hiển thị thông tin ảnh dành cho VNCode.
+    Kế thừa từ QWidget để tích hợp hoàn hảo vào hệ thống QTabWidget.
+    Hỗ trợ zoom, pan, xem kích thước, metadata, dung lượng file.
+    """
+    def __init__(self, parent=None, path=""):
+        super().__init__(parent)
+        self.path = path
+        self.ext = os.path.splitext(path)[1].lower() if path else ""
+        self.is_binary = True
+        self.is_code_editor = False
+        self.file_info = QFileInfo(path) if path else None
+        self.info = {}
+        
+        if self.path:
+            self.setProperty("file_path", os.path.abspath(self.path))
+
+        # Khởi tạo giao diện chính
+        self.layout_root = QHBoxLayout(self)
+        self.layout_root.setContentsMargins(6, 6, 6, 6)
+        self.layout_root.setSpacing(8)
+
+        # Cụm hiển thị ảnh
+        self.scene = QGraphicsScene(self)
+        self.image_view = ImageViewer(self.scene, self)
+        self.layout_root.addWidget(self.image_view, 1)
+
+        # Cụm thanh thông tin (Sidebar bên phải)
+        self.group_layout_image = QGroupBox("Thông tin ảnh")
+        self.group_layout_image.setFixedWidth(280)
+        self.group_layout_image.setStyleSheet("""
+            QGroupBox {
+                background-color: #252526;
+                color: #569cd6;
+                font-weight: bold;
+                border: 1px solid #3c3c3c;
+                border-radius: 6px;
+                margin-top: 10px;
+                padding: 12px 8px 8px 8px;
+            }
+            QGroupBox::title {
+                subcontrol-origin: margin;
+                left: 10px;
+                padding: 0 4px;
+            }
+            QLabel {
+                color: #cccccc;
+                font-size: 12px;
+                padding: 2px;
+            }
+            QPushButton {
+                background-color: #333333;
+                color: #ffffff;
+                border: 1px solid #444444;
+                border-radius: 4px;
+                padding: 4px 8px;
+            }
+            QPushButton:hover {
+                background-color: #007acc;
+            }
+        """)
+        self.layout_image_information = QVBoxLayout(self.group_layout_image)
+        self.layout_image_information.setSpacing(6)
+        self.layout_root.addWidget(self.group_layout_image)
+
+        # Thanh công cụ zoom thu nhỏ/phóng to/reset
+        btn_layout = QHBoxLayout()
+        self.btn_zoom_in = QPushButton("Zoom +")
+        self.btn_zoom_out = QPushButton("Zoom -")
+        self.btn_zoom_reset = QPushButton("Reset")
+        self.btn_zoom_in.clicked.connect(lambda: self.image_view.scale(1.2, 1.2))
+        self.btn_zoom_out.clicked.connect(lambda: self.image_view.scale(1.0 / 1.2, 1.0 / 1.2))
+        self.btn_zoom_reset.clicked.connect(self.reset_zoom)
+        btn_layout.addWidget(self.btn_zoom_in)
+        btn_layout.addWidget(self.btn_zoom_out)
+        btn_layout.addWidget(self.btn_zoom_reset)
+        self.layout_image_information.addLayout(btn_layout)
+
+        # Tải ảnh và hiển thị thông tin
+        self.load_image()
+        self.update_information()
+
+    def load_image(self):
+        if not self.path or not os.path.exists(self.path):
+            raise EditorInitializationError(f"File không tồn tại: {self.path}")
+
+        self.pixmap = QPixmap(self.path)
+        if self.pixmap.isNull():
+            raise EditorInitializationError(f"Định dạng ảnh không được hỗ trợ hoặc file bị hỏng: {self.path}")
+
+        self.scene.clear()
+        self.pixmap_item = self.scene.addPixmap(self.pixmap)
+        self.image_view.setSceneRect(QRectF(self.pixmap.rect()))
+
+    def reset_zoom(self):
+        self.image_view.resetTransform()
+        if hasattr(self, 'pixmap') and not self.pixmap.isNull():
+            self.image_view.setSceneRect(QRectF(self.pixmap.rect()))
+
+    def update_information(self):
+        if not self.file_info or not self.file_info.exists():
+            return
+            
+        reader = QImageReader(self.path)
+        img_size = reader.size() if reader.canRead() else (self.pixmap.size() if hasattr(self, 'pixmap') else QSize(0, 0))
+
+        self.info['name'] = self.file_info.fileName()
+        self.info['ext'] = self.ext
+        self.info['path'] = self.path
+        
+        # Format ngày tháng an toàn
+        last_mod = self.file_info.lastModified()
+        self.info['last modified'] = last_mod.toString("yyyy-MM-dd HH:mm:ss") if last_mod.isValid() else "N/A"
+        
+        created = self.file_info.birthTime()
+        self.info['created date'] = created.toString("yyyy-MM-dd HH:mm:ss") if created.isValid() else "N/A"
+
+        # Format dung lượng
+        size_bytes = self.file_info.size()
+        if size_bytes < 1024:
+            self.info['size'] = f"{size_bytes} B"
+        elif size_bytes < 1024 * 1024:
+            self.info['size'] = f"{size_bytes / 1024:.2f} KB"
+        elif size_bytes < 1024 * 1024 * 1024:
+            self.info['size'] = f"{size_bytes / (1024 * 1024):.2f} MB"
+        else:
+            self.info['size'] = f"{size_bytes / (1024 * 1024 * 1024):.2f} GB"
+
+        self.info['width'] = str(img_size.width())
+        self.info['height'] = str(img_size.height())
+        self.info['resolution'] = f"{img_size.width()} × {img_size.height()}"
+
+        # Hiển thị thông tin
+        fields = [
+            ("Tên file", self.info['name']),
+            ("Kích thước", self.info['resolution']),
+            ("Dung lượng", self.info['size']),
+            ("Định dạng", self.info['ext'].upper()),
+            ("Ngày tạo", self.info['created date']),
+            ("Sửa đổi", self.info['last modified']),
+            ("Đường dẫn", self.info['path']),
+        ]
+
+        for label_text, val in fields:
+            lbl = QLabel(f"<b>{label_text}:</b> {val}")
+            lbl.setWordWrap(True)
+            self.layout_image_information.addWidget(lbl)
+
+        self.layout_image_information.addStretch(1)
+
+    # Các phương thức phòng thủ để tương thích an toàn với hệ thống tab & text editor của VNCode
+    def toPlainText(self) -> str:
+        return ""
+
+    def setPlainText(self, text: str) -> None:
+        pass
+
+    def textCursor(self):
+        return None
+
+    def selectAll(self) -> None:
+        pass
+
+    def is_binary_editor(self) -> bool:
+        return True
+
+    def get_status_info(self) -> str:
+        if hasattr(self, 'pixmap') and not self.pixmap.isNull():
+            return f"Ảnh: {self.pixmap.width()}x{self.pixmap.height()} px | {self.info.get('size', '')}"
+        return "Trình xem ảnh"
+
+class Sound_Editor(QWidget):
+    """
+    Trình xem và phát âm thanh dành cho VNCode.
+    Kế thừa từ QWidget để tích hợp hoàn hảo vào hệ thống QTabWidget.
+    Tương thích chuẩn PyQt5 (QMediaPlayer, QMediaContent).
+    Hỗ trợ phát, tạm dừng, dừng, tua thanh trượt (seek), chỉnh âm lượng nội bộ,
+    và hiển thị thông tin metadata đầy đủ với giao diện Dark Theme chuẩn VNCode.
+    """
+    def __init__(self, *args, **kwargs):
+        parent = kwargs.pop("parent", None)
+        path = kwargs.pop("path", "")
+        if args:
+            if isinstance(args[0], QWidget) or args[0] is None:
+                parent = args[0]
+                if len(args) > 1:
+                    path = args[1]
+            else:
+                path = str(args[0])
+                if len(args) > 1 and (isinstance(args[1], QWidget) or args[1] is None):
+                    parent = args[1]
+        super().__init__(parent)
+        self.path = path or ""
+        self.ext = os.path.splitext(self.path)[1].lower() if self.path else ""
+        self.is_binary = True
+        self.is_code_editor = False
+        self.duration_ms = 0
+        self.position_ms = 0
+        self.is_slider_tracking = False
+        self.info = {}
+        
+        if self.path:
+            self.setProperty("file_path", os.path.abspath(self.path))
+            self.file_info = QFileInfo(self.path)
+        else:
+            self.file_info = None
+
+        # Khởi tạo QMediaPlayer chuẩn PyQt5
+        self.player = QMediaPlayer(self)
+        self.player.setNotifyInterval(100)
+        self.player.positionChanged.connect(self._on_position_changed)
+        self.player.durationChanged.connect(self._on_duration_changed)
+        self.player.stateChanged.connect(self._on_state_changed)
+        self.player.error.connect(self._on_player_error)
+
+        # Xây dựng giao diện
+        self._init_ui()
+
+        # Nạp dữ liệu âm thanh và thông tin
+        if self.path:
+            self.load_sound()
+            self.update_information()
+
+    def _init_ui(self):
+        # Bố cục chính chia 2 cột: Trình phát bên trái, Metadata bên phải
+        self.layout_root = QHBoxLayout(self)
+        self.layout_root.setContentsMargins(12, 12, 12, 12)
+        self.layout_root.setSpacing(12)
+
+        # --- BÊN TRÁI: KHU VỰC ĐIỀU KHIỂN PHÁT NHẠC ---
+        self.group_player = QGroupBox("Trình phát âm thanh")
+        self.group_player.setStyleSheet("""
+            QGroupBox {
+                background-color: #1e1e1e;
+                color: #569cd6;
+                font-weight: bold;
+                border: 1px solid #3c3c3c;
+                border-radius: 6px;
+                margin-top: 10px;
+                padding: 16px 14px 14px 14px;
+            }
+            QGroupBox::title {
+                subcontrol-origin: margin;
+                left: 12px;
+                padding: 0 4px;
+            }
+            QLabel {
+                color: #cccccc;
+            }
+            QPushButton {
+                background-color: #333333;
+                color: #ffffff;
+                border: 1px solid #444444;
+                border-radius: 4px;
+                padding: 6px 14px;
+                font-size: 13px;
+                font-weight: 500;
+            }
+            QPushButton:hover {
+                background-color: #007acc;
+                border-color: #007acc;
+            }
+            QPushButton:pressed {
+                background-color: #005a9e;
+            }
+            QSlider::groove:horizontal {
+                height: 6px;
+                background: #333333;
+                border-radius: 3px;
+            }
+            QSlider::sub-page:horizontal {
+                background: #007acc;
+                border-radius: 3px;
+            }
+            QSlider::handle:horizontal {
+                background: #ffffff;
+                border: 1px solid #007acc;
+                width: 14px;
+                margin-top: -4px;
+                margin-bottom: -4px;
+                border-radius: 7px;
+            }
+            QSlider::handle:horizontal:hover {
+                background: #0098ff;
+            }
+        """)
+        self.layout_player = QVBoxLayout(self.group_player)
+        self.layout_player.setSpacing(14)
+        self.layout_root.addWidget(self.group_player, 1)
+
+        # 1. Header: Icon & Tiêu đề bài hát
+        header_layout = QHBoxLayout()
+        self.lbl_icon = QLabel("🎵")
+        self.lbl_icon.setStyleSheet("font-size: 36px; padding-right: 8px;")
+        header_layout.addWidget(self.lbl_icon)
+
+        title_col = QVBoxLayout()
+        file_name = self.file_info.fileName() if self.file_info else "Không có file"
+        self.lbl_title = QLabel(file_name)
+        self.lbl_title.setStyleSheet("font-size: 16px; font-weight: bold; color: #ffffff;")
+        self.lbl_title.setWordWrap(True)
+        title_col.addWidget(self.lbl_title)
+
+        self.lbl_status = QLabel("Sẵn sàng")
+        self.lbl_status.setStyleSheet("color: #858585; font-size: 12px;")
+        title_col.addWidget(self.lbl_status)
+        header_layout.addLayout(title_col, 1)
+        self.layout_player.addLayout(header_layout)
+
+        # 2. Timeline slider & thời gian
+        timeline_layout = QHBoxLayout()
+        self.lbl_time_cur = QLabel("00:00")
+        self.lbl_time_cur.setStyleSheet("color: #9cdcfe; font-family: monospace; font-size: 12px;")
+        timeline_layout.addWidget(self.lbl_time_cur)
+
+        self.slider_audio = QSlider(Qt.Horizontal)
+        self.slider_audio.setRange(0, 0)
+        self.slider_audio.sliderPressed.connect(self._on_slider_pressed)
+        self.slider_audio.sliderMoved.connect(self._on_slider_moved)
+        self.slider_audio.sliderReleased.connect(self._on_slider_released)
+        timeline_layout.addWidget(self.slider_audio, 1)
+
+        self.lbl_time_total = QLabel("00:00")
+        self.lbl_time_total.setStyleSheet("color: #858585; font-family: monospace; font-size: 12px;")
+        timeline_layout.addWidget(self.lbl_time_total)
+        self.layout_player.addLayout(timeline_layout)
+
+        # 3. Nút điều khiển (Tua -5s, Play / Pause, Stop, Tua +5s)
+        controls_layout = QHBoxLayout()
+        controls_layout.setSpacing(10)
+
+        self.btn_rewind = QPushButton("⏪ -5s")
+        self.btn_rewind.clicked.connect(lambda: self.seek_relative(-5000))
+        controls_layout.addWidget(self.btn_rewind)
+
+        self.btn_play = QPushButton("▶ Phát")
+        self.btn_play.setStyleSheet("min-width: 90px; font-weight: bold;")
+        self.btn_play.clicked.connect(self.toggle_play)
+        controls_layout.addWidget(self.btn_play)
+
+        self.btn_stop = QPushButton("⏹ Dừng")
+        self.btn_stop.clicked.connect(self.stop_sound)
+        controls_layout.addWidget(self.btn_stop)
+
+        self.btn_forward = QPushButton("⏩ +5s")
+        self.btn_forward.clicked.connect(lambda: self.seek_relative(5000))
+        controls_layout.addWidget(self.btn_forward)
+
+        controls_layout.addStretch(1)
+        self.layout_player.addLayout(controls_layout)
+
+        # 4. Thanh âm lượng độc lập
+        volume_layout = QHBoxLayout()
+        volume_layout.setSpacing(8)
+        self.lbl_vol_icon = QLabel("🔊 Âm lượng:")
+        self.lbl_vol_icon.setStyleSheet("color: #cccccc; font-size: 12px;")
+        volume_layout.addWidget(self.lbl_vol_icon)
+
+        self.slider_volume = QSlider(Qt.Horizontal)
+        self.slider_volume.setRange(0, 100)
+        self.slider_volume.setValue(70)
+        self.slider_volume.setFixedWidth(140)
+        self.slider_volume.valueChanged.connect(self._on_volume_changed)
+        volume_layout.addWidget(self.slider_volume)
+
+        self.lbl_vol_val = QLabel("70%")
+        self.lbl_vol_val.setStyleSheet("color: #9cdcfe; font-family: monospace; font-size: 12px; min-width: 35px;")
+        volume_layout.addWidget(self.lbl_vol_val)
+
+        volume_layout.addStretch(1)
+        self.layout_player.addLayout(volume_layout)
+
+        self.layout_player.addStretch(1)
+
+        # --- BÊN PHẢI: KHU VỰC THÔNG TIN FILE (METADATA SIDEBAR) ---
+        self.group_info = QGroupBox("Thông tin âm thanh")
+        self.group_info.setFixedWidth(280)
+        self.group_info.setStyleSheet("""
+            QGroupBox {
+                background-color: #252526;
+                color: #569cd6;
+                font-weight: bold;
+                border: 1px solid #3c3c3c;
+                border-radius: 6px;
+                margin-top: 10px;
+                padding: 12px 8px 8px 8px;
+            }
+            QGroupBox::title {
+                subcontrol-origin: margin;
+                left: 10px;
+                padding: 0 4px;
+            }
+            QLabel {
+                color: #cccccc;
+                font-size: 12px;
+                padding: 2px;
+            }
+        """)
+        self.layout_info = QVBoxLayout(self.group_info)
+        self.layout_info.setSpacing(6)
+        self.layout_root.addWidget(self.group_info)
+
+    @staticmethod
+    def format_time(ms: int) -> str:
+        if ms <= 0:
+            return "00:00"
+        seconds = ms // 1000
+        mins = seconds // 60
+        secs = seconds % 60
+        hours = mins // 60
+        if hours > 0:
+            mins = mins % 60
+            return f"{hours:02d}:{mins:02d}:{secs:02d}"
+        return f"{mins:02d}:{secs:02d}"
+
+    def load_sound(self):
+        if not self.path or not os.path.exists(self.path):
+            raise EditorInitializationError(f"File không tồn tại: {self.path}")
+
+        try:
+            content = QMediaContent(QUrl.fromLocalFile(os.path.abspath(self.path)))
+            self.player.setMedia(content)
+            self.player.setVolume(self.slider_volume.value())
+        except Exception as e:
+            raise EditorInitializationError(f"Lỗi nạp file âm thanh '{self.path}': {e}") from e
+
+    def update_information(self):
+        if not self.file_info or not self.file_info.exists():
+            return
+
+        self.info['name'] = self.file_info.fileName()
+        self.info['ext'] = self.ext
+        self.info['path'] = self.path
+
+        last_mod = self.file_info.lastModified()
+        self.info['last modified'] = last_mod.toString("yyyy-MM-dd HH:mm:ss") if last_mod.isValid() else "N/A"
+
+        created = self.file_info.birthTime()
+        self.info['created date'] = created.toString("yyyy-MM-dd HH:mm:ss") if created.isValid() else "N/A"
+
+        size_bytes = self.file_info.size()
+        if size_bytes < 1024:
+            self.info['size'] = f"{size_bytes} B"
+        elif size_bytes < 1024 * 1024:
+            self.info['size'] = f"{size_bytes / 1024:.2f} KB"
+        elif size_bytes < 1024 * 1024 * 1024:
+            self.info['size'] = f"{size_bytes / (1024 * 1024):.2f} MB"
+        else:
+            self.info['size'] = f"{size_bytes / (1024 * 1024 * 1024):.2f} GB"
+
+        self.info['duration'] = self.format_time(self.duration_ms)
+
+        fields = [
+            ("Tên file", self.info['name']),
+            ("Định dạng", self.info['ext'].upper()),
+            ("Dung lượng", self.info['size']),
+            ("Thời lượng", self.info['duration']),
+            ("Ngày tạo", self.info['created date']),
+            ("Sửa đổi", self.info['last modified']),
+            ("Đường dẫn", self.info['path']),
+        ]
+
+        while self.layout_info.count():
+            item = self.layout_info.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+
+        for label_text, val in fields:
+            lbl = QLabel(f"<b>{label_text}:</b> {val}")
+            lbl.setWordWrap(True)
+            if label_text == "Thời lượng":
+                self.lbl_duration_info = lbl
+            self.layout_info.addWidget(lbl)
+
+        self.layout_info.addStretch(1)
+
+    def toggle_play(self):
+        if self.player.state() == QMediaPlayer.PlayingState:
+            self.player.pause()
+        else:
+            self.player.play()
+
+    def play_sound(self):
+        self.player.play()
+
+    def stop_sound(self):
+        if self.player:
+            self.player.stop()
+            self.player.setPosition(0)
+            if hasattr(self, 'slider_audio'):
+                self.slider_audio.setValue(0)
+            if hasattr(self, 'lbl_time_cur'):
+                self.lbl_time_cur.setText("00:00")
+
+    def seek_relative(self, offset_ms: int):
+        new_pos = max(0, min(self.duration_ms, self.player.position() + offset_ms))
+        self.player.setPosition(new_pos)
+
+    def _on_slider_pressed(self):
+        self.is_slider_tracking = True
+
+    def _on_slider_moved(self, pos: int):
+        self.lbl_time_cur.setText(self.format_time(pos))
+
+    def _on_slider_released(self):
+        self.is_slider_tracking = False
+        self.player.setPosition(self.slider_audio.value())
+
+    def _on_volume_changed(self, val: int):
+        self.player.setVolume(val)
+        self.lbl_vol_val.setText(f"{val}%")
+        if val == 0:
+            self.lbl_vol_icon.setText("🔇 Âm lượng:")
+        elif val < 50:
+            self.lbl_vol_icon.setText("🔉 Âm lượng:")
+        else:
+            self.lbl_vol_icon.setText("🔊 Âm lượng:")
+
+    def _on_position_changed(self, pos: int):
+        self.position_ms = pos
+        if not self.is_slider_tracking:
+            self.slider_audio.setValue(pos)
+            self.lbl_time_cur.setText(self.format_time(pos))
+
+    def _on_duration_changed(self, duration: int):
+        self.duration_ms = duration
+        self.slider_audio.setRange(0, duration)
+        formatted = self.format_time(duration)
+        self.lbl_time_total.setText(formatted)
+        if hasattr(self, 'lbl_duration_info'):
+            self.lbl_duration_info.setText(f"<b>Thời lượng:</b> {formatted}")
+
+    def _on_state_changed(self, state):
+        if state == QMediaPlayer.PlayingState:
+            self.btn_play.setText("⏸ Tạm dừng")
+            self.lbl_status.setText("Đang phát")
+            self.lbl_status.setStyleSheet("color: #4ec9b0; font-size: 12px; font-weight: bold;")
+        elif state == QMediaPlayer.PausedState:
+            self.btn_play.setText("▶ Tiếp tục")
+            self.lbl_status.setText("Tạm dừng")
+            self.lbl_status.setStyleSheet("color: #ce9178; font-size: 12px; font-weight: bold;")
+        else:
+            self.btn_play.setText("▶ Phát")
+            self.lbl_status.setText("Đã dừng")
+            self.lbl_status.setStyleSheet("color: #858585; font-size: 12px;")
+
+    def _on_player_error(self):
+        err_msg = self.player.errorString() or "Lỗi phát âm thanh không xác định"
+        self.lbl_status.setText(f"Lỗi: {err_msg}")
+        self.lbl_status.setStyleSheet("color: #f14c4c; font-size: 12px; font-weight: bold;")
+
+    def closeEvent(self, event):
+        self.stop_sound()
+        if self.player:
+            self.player.setMedia(QMediaContent())
+        super().closeEvent(event)
+
+    # CÁC PHƯƠNG THỨC PHÒNG THỦ TƯƠNG THÍCH HỆ THỐNG TAB & TEXT EDITOR CỦA VNCODE
+    def toPlainText(self) -> str:
+        return ""
+
+    def setPlainText(self, text: str) -> None:
+        pass
+
+    def textCursor(self):
+        return None
+
+    def selectAll(self) -> None:
+        pass
+
+    def is_binary_editor(self) -> bool:
+        return True
+
+    def get_status_info(self) -> str:
+        cur = self.format_time(self.position_ms)
+        total = self.format_time(self.duration_ms)
+        size_str = self.info.get('size', '')
+        return f"Âm thanh: {cur} / {total} | {size_str}"
+
+
 class Main(QMainWindow):
     LANG_KEYWORDS = {
         'cpp': {
@@ -122,8 +1777,95 @@ class Main(QMainWindow):
             '.go': 'go',
             '.rs': 'rust',
             '.cs': 'c#',
+            '.html': "HTML",
+            ".css": 'CSS',
         }
         return ext_map.get(ext, '')
+    
+    def _get_non_lang_from_ext(self) -> Dict[str, List]:
+        """Map danh sách định dạng không phải code (ảnh / âm thanh / nhị phân)"""
+        non_ext_lang = {
+            "ext_image": [
+                ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".ico",
+                ".pbm", ".pgm", ".ppm", ".xbm", ".xpm", ".tga", ".dds", ".svg"
+            ],
+            "ext_sound": [
+                ".mp3", ".wav", ".ogg", ".m4a", ".aac", ".flac", ".opus",
+                ".wma", ".aiff", ".aif", ".caf", ".mid", ".midi", ".mod",
+                ".s3m", ".xm", ".it"
+            ],
+            "ext_binary": [
+                ".bin", ".hex", ".blk", ".dat", ".raw", ".exe", ".dll", ".so", ".o", ".obj", ".class"
+            ]
+        }
+        return non_ext_lang
+    
+    def check_non_lang_from_ext(self, ext: str = "") -> bool:
+        """Kiểm tra xem ext có thuộc nhóm file không phải code không"""
+        if not ext:
+            return False
+        non_ext_lang = self._get_non_lang_from_ext()
+        for key, value in non_ext_lang.items():
+            if ext.lower() in value:
+                return True
+        return False
+
+    # --------------------------------------------------------------------------
+    # HỆ THỐNG ĐĂNG KÝ VÀ QUẢN LÝ NON-CODE EDITORS (DỄ DÀNG MỞ RỘNG)
+    # --------------------------------------------------------------------------
+    def _init_non_code_editors(self):
+        """Khởi tạo registry cho các editor không phải code"""
+        self.non_code_editor_registry = {}
+        
+        # Mặc định đăng ký Image_editor cho toàn bộ định dạng ảnh
+        image_extensions = self._get_non_lang_from_ext().get("ext_image", [])
+        self.register_non_code_editor(image_extensions, Image_editor)
+
+        # Mặc định đăng ký Sound_editor cho toàn bộ định dạnh âm thanh
+        sound_extensions_fallback = self._get_non_lang_from_ext().get("ext_sound", [])
+        self.register_non_code_editor(sound_extensions_fallback, Sound_Editor)
+
+        # Mặc định đăng ký B2_ASM_C_CPP cho toàn bộ định dạng nhị phân/hex
+        binary_extensions = self._get_non_lang_from_ext().get("ext_binary", [])
+        self.register_non_code_editor(binary_extensions, B2_ASM_C_CPP)
+
+    def register_non_code_editor(self, extensions, editor_factory):
+        """
+        Đăng ký một class hoặc factory cho các định dạng file không phải code.
+        Khi tương lai cần thêm bất kỳ editor nào khác (Audio_editor, Hex_editor,...):
+        chỉ cần gọi self.register_non_code_editor(['.mp3', '.wav'], Audio_editor).
+        """
+        if isinstance(extensions, str):
+            extensions = [extensions]
+        for ext in extensions:
+            self.non_code_editor_registry[ext.lower()] = editor_factory
+
+    def is_non_code_file(self, ext: str) -> bool:
+        """Kiểm tra xem đuôi file có editor chuyên dụng (non-code) đã đăng ký không"""
+        if not ext:
+            return False
+        if not hasattr(self, 'non_code_editor_registry'):
+            self._init_non_code_editors()
+        return ext.lower() in self.non_code_editor_registry
+
+    def create_non_code_editor(self, file_path: str, ext: str):
+        """
+        Tạo non-code editor tương ứng với file.
+        Có xử lý exception rõ ràng để bắt lỗi và mở rộng dễ dàng trong tương lai.
+        """
+        ext = ext.lower()
+        if not self.is_non_code_file(ext):
+            raise UnsupportedEditorError(f"Chưa có editor hỗ trợ định dạng '{ext}'.")
+
+        factory = self.non_code_editor_registry[ext]
+        try:
+            editor = factory(path=file_path)
+            return editor
+        except NonCodeEditorError:
+            raise
+        except Exception as e:
+            logger.error(f"Lỗi khởi tạo non-code editor cho '{file_path}': {e}")
+            raise EditorInitializationError(f"Không thể mở file bằng non-code editor: {e}") from e
 
     def get_buffer_symbols(self, text: str, cursor_pos: int = 0, prefix: str = "", lang: str = None) -> list[tuple[str, str]]:
         """Lấy tất cả identifier có trong file, phân loại theo scope, ưu tiên gần cursor"""
@@ -492,34 +2234,42 @@ class Main(QMainWindow):
     def update_cursor_position(self):
         if self.tabFile.currentWidget():
             editor = self.tabFile.currentWidget()
-            cursor = editor.textCursor()
-            line = cursor.blockNumber() + 1
-            col = cursor.columnNumber() + 1
-            self.statusBar.showMessage(f"Ln: {line}, Col: {col}")
+            if hasattr(editor, 'textCursor') and editor.textCursor() is not None:
+                cursor = editor.textCursor()
+                line = cursor.blockNumber() + 1
+                col = cursor.columnNumber() + 1
+                self.statusBar.showMessage(f"Ln: {line}, Col: {col}")
+            elif hasattr(editor, 'get_status_info'):
+                self.statusBar.showMessage(editor.get_status_info())
+            else:
+                self.statusBar.showMessage("")
 
     def select_all_text(self):
         if self.tabFile.currentWidget():
             editor = self.tabFile.currentWidget()
-            editor.selectAll()
+            if hasattr(editor, 'selectAll'):
+                editor.selectAll()
 
     def copy_text(self):
         if self.tabFile.currentWidget():
             editor = self.tabFile.currentWidget()
-            cursor = editor.textCursor()
-            if cursor.hasSelection():
-                selected_text = cursor.selectedText()
-                QApplication.clipboard().setText(selected_text)
-                self.statusBar.showMessage("Selected text copied to clipboard", 2000)
-            else:
-                self.statusBar.showMessage("No text selected to copy", 2000)
+            if hasattr(editor, 'textCursor') and editor.textCursor() is not None:
+                cursor = editor.textCursor()
+                if cursor.hasSelection():
+                    selected_text = cursor.selectedText()
+                    QApplication.clipboard().setText(selected_text)
+                    self.statusBar.showMessage("Selected text copied to clipboard", 2000)
+                else:
+                    self.statusBar.showMessage("No text selected to copy", 2000)
 
     def paste_text(self):
         if self.tabFile.currentWidget():
             editor = self.tabFile.currentWidget()
-            clipboard_text = QApplication.clipboard().text()
-            cursor = editor.textCursor()
-            cursor.insertText(clipboard_text)
-            self.statusBar.showMessage("Clipboard text pasted", 2000)
+            if hasattr(editor, 'textCursor') and editor.textCursor() is not None:
+                clipboard_text = QApplication.clipboard().text()
+                cursor = editor.textCursor()
+                cursor.insertText(clipboard_text)
+                self.statusBar.showMessage("Clipboard text pasted", 2000)
 
     def KeyPressEvent(self):
         self.shortcut = []
@@ -565,7 +2315,7 @@ class Main(QMainWindow):
         self._dir = Path(__file__).parent.as_posix()
         self.setWindowIcon(QIcon(resource_path("icon_VNCode.ico")))
         self.theme_color = "#1e1e1e"
-        self.language = "vi"
+        self.web_browser = "auto"
         self.setStyleSheet(f"""
         /* === Main Window === */
         QMainWindow, QWidget {{
@@ -736,8 +2486,9 @@ class Main(QMainWindow):
         
         config = self._load_config()
         self.theme_color = config.get("theme_color", "#1e1e1e")
-        self.language = config.get("language", "vi")
+        self.web_browser = config.get("web_browser", "auto")
         self.auto_save_enabled = config.get("auto_save", False)
+        self.header_markdown = config.get("header_markdown", DEFAULT_MARKDOWN_HEADER)
         
         # Snippets storage for extensions
         self.extension_snippets = defaultdict(list)
@@ -754,6 +2505,9 @@ class Main(QMainWindow):
         
         # Extension hooks (for runtime integration)
         self.extension_hooks = None
+        
+        # Non-code editors (Image_editor, etc.)
+        self._init_non_code_editors()
         
         self.initUI()
         
@@ -792,6 +2546,7 @@ class Main(QMainWindow):
         self.run_action = self.run_menu.addAction("Run Current File")
         self.run_action.setShortcut(QKeySequence("F5"))
         self.settings_action = self.settings_menu.addAction("Preferences")
+        self.settings_action.setShortcuts(QKeySequence("Ctrl+Shift+P"))
 
         self.open_action.triggered.connect(self.open_file)
         self.new_action.triggered.connect(self.new_file)
@@ -808,6 +2563,10 @@ class Main(QMainWindow):
         self.auto_save_action.setCheckable(True)
         self.auto_save_action.setChecked(self.auto_save_enabled)
         self.auto_save_action.triggered.connect(self.toggle_auto_save)
+        
+        self.recovery_hex_action = self.file_menu.addAction("Recovery Hex")
+        self.recovery_hex_action.setEnabled(False)  # Luôn disable khi file không phải là binary
+        self.recovery_hex_action.triggered.connect(self.recovery_hex)
         self.file_menu.addSeparator()
         
         self.run_action.triggered.connect(self.run_current_file)
@@ -1066,6 +2825,33 @@ class Main(QMainWindow):
 
 
     def create_editor(self, file_path=None, content=""):
+        if file_path:
+            ext = os.path.splitext(file_path)[1].lower()
+            
+            # --- 1. Xử lý các editor không phải code (Non-code editors như Image_editor,...) ---
+            if self.is_non_code_file(ext):
+                try:
+                    editor = self.create_non_code_editor(file_path, ext)
+                    if editor:
+                        editor.setProperty("file_path", os.path.abspath(file_path))
+                        return editor
+                except NonCodeEditorError as e:
+                    logger.error(f"Lỗi khởi tạo non-code editor cho '{file_path}': {e}")
+                    QMessageBox.warning(self, "Lỗi mở file", str(e))
+                    return None
+                except Exception as e:
+                    logger.error(f"Lỗi ngoại lệ khi tạo non-code editor cho '{file_path}': {e}")
+                    QMessageBox.warning(self, "Lỗi", f"Không thể hiển thị file: {e}")
+                    return None
+
+            # --- 2. Chặn các file nhị phân/âm thanh chưa có editor hỗ trợ ---
+            if self.check_non_lang_from_ext(ext):
+                QMessageBox.information(
+                    self, "Thông báo",
+                    f"Định dạng '{ext}' hiện chưa được hỗ trợ trình xem phù hợp trong VNCode."
+                )
+                return None
+
         class LineNumberArea(QWidget):
             def __init__(self, editor):
                 super().__init__(editor)
@@ -1187,83 +2973,128 @@ class Main(QMainWindow):
                 self.unused_class_format.setFontWeight(QFont.Bold)
 
                 # ========================================================
+                if self.lang != "markdown":
+                    # 0. C/C++ Macros (Highest priority: overrides keywords and identifiers)
+                    if self.lang in ['cpp', 'c']:
+                        self.highlighting_rules.append((re.compile(r'^\s*(#\s*[a-zA-Z0-9_]+)'), self.module_format, 1))
+                        self.highlighting_rules.append((re.compile(r'#\s*include\s*(<[^>]+>)'), self.string_format, 1))
+
+                    # 1. Numbers (first)
+                    self.highlighting_rules.append((re.compile(r'\b\d+(\.\d+)?\b'), self.number_format))
                 
-                # 0. C/C++ Macros (Highest priority: overrides keywords and identifiers)
-                if self.lang in ['cpp', 'c']:
-                    self.highlighting_rules.append((re.compile(r'^\s*(#\s*[a-zA-Z0-9_]+)'), self.module_format, 1))
-                    self.highlighting_rules.append((re.compile(r'#\s*include\s*(<[^>]+>)'), self.string_format, 1))
+                    # 2. Keywords (will override identifiers)
+                    keywords = [
+                        'if', 'else', 'for', 'while', 'do', 'switch', 'case', 'return', 'class', 'struct',
+                        'int', 'float', 'double', 'char', 'void', 'bool', 'const', 'static', 'public', 'private',
+                        'def', 'import', 'from', 'as', 'True', 'False', 'None', 'print', 'in', 'elif', 'try', 'except', 
+                        'finally', 'with', 'yield', 'async', 'await', 'lambda', 'pass', 'break', 'continue'
+                    ]
+                    for word in keywords:
+                        pattern = r'\b' + word + r'\b'
+                        self.highlighting_rules.append((re.compile(pattern), self.keyword_format))
 
-                # 1. Numbers (first)
-                self.highlighting_rules.append((re.compile(r'\b\d+(\.\d+)?\b'), self.number_format))
-                
-                # 2. Keywords (will override identifiers)
-                keywords = [
-                    'if', 'else', 'for', 'while', 'do', 'switch', 'case', 'return', 'class', 'struct',
-                    'int', 'float', 'double', 'char', 'void', 'bool', 'const', 'static', 'public', 'private',
-                    'def', 'import', 'from', 'as', 'True', 'False', 'None', 'print', 'in', 'elif', 'try', 'except', 
-                    'finally', 'with', 'yield', 'async', 'await', 'lambda', 'pass', 'break', 'continue'
-                ]
-                for word in keywords:
-                    pattern = r'\b' + word + r'\b'
-                    self.highlighting_rules.append((re.compile(pattern), self.keyword_format))
+                    # 3. Braces
+                    self.highlighting_rules.append((re.compile(r'[\{\}\[\]\(\)]'), self.brace_format))
 
-                # 3. Braces
-                self.highlighting_rules.append((re.compile(r'[\{\}\[\]\(\)]'), self.brace_format))
+                    # 4. String Prefix (f, r, b, u)
+                    self.highlighting_rules.append((re.compile(r'\b[fFrRbBuU]+(?=["\'])'), self.string_prefix_format))
 
-                # 4. String Prefix (f, r, b, u)
-                self.highlighting_rules.append((re.compile(r'\b[fFrRbBuU]+(?=["\'])'), self.string_prefix_format))
+                    # 5. Strings
+                    self.highlighting_rules.append((re.compile(r'"[^"\\]*(\\.[^"\\]*)*"'), self.string_format))
+                    self.highlighting_rules.append((re.compile(r"'[^'\\]*(\\.[^'\\]*)*'"), self.string_format))
 
-                # 5. Strings
-                self.highlighting_rules.append((re.compile(r'"[^"\\]*(\\.[^"\\]*)*"'), self.string_format))
-                self.highlighting_rules.append((re.compile(r"'[^'\\]*(\\.[^'\\]*)*'"), self.string_format))
-
-                # 6. F-String (only Python)
-                if self.lang in ['python', 'nim']:
-                    self.fstring_pattern = re.compile(
-                        r'([fF]"[^"\n]*)?(\{[^"\n]*?\})?([^"\n]*?")'
-                    )
-                    self.highlighting_rules.append((self.fstring_pattern, "fstring-enhanced"))
+                    # 6. F-String (only Python)
+                    if self.lang in ['python', 'nim']:
+                        self.fstring_pattern = re.compile(
+                            r'([fF]"[^"\n]*)?(\{[^"\n]*?\})?([^"\n]*?")'
+                        )
+                        self.highlighting_rules.append((self.fstring_pattern, "fstring-enhanced"))
                     
                     self.highlighting_rules.append((re.compile(r'f"[^"\\]*(\\.[^"\\]*)*"', re.IGNORECASE), self.fstring_format))
                     self.highlighting_rules.append((re.compile(r"f'[^'\\]*(\\.[^'\\]*)*'", re.IGNORECASE), self.fstring_format))
 
-                # 7. Escape sequences
-                self.highlighting_rules.append((re.compile(r'\\[\\\'"nrtvfa0-7xUu]'), self.escape_format))
+                    # 7. Escape sequences
+                    self.highlighting_rules.append((re.compile(r'\\[\\\'"nrtvfa0-7xUu]'), self.escape_format))
 
-                # 8. PEP8-based identifier highlighting (ONLY FOR PYTHON)
-                if self.lang == 'python':
-                    # Modules in import/from
-                    self.highlighting_rules.append((re.compile(r'\b(?:import|from)\s+([a-zA-Z0-9_\.]+)'), self.module_format, 1))
+                    # 8. PEP8-based identifier highlighting (ONLY FOR PYTHON)
+                    if self.lang == 'python':
+                        # Modules in import/from
+                        self.highlighting_rules.append((re.compile(r'\b(?:import|from)\s+([a-zA-Z0-9_\.]+)'), self.module_format, 1))
 
-                    # Functions (followed by '(')
-                    self.highlighting_rules.append((re.compile(r'\b[a-zA-Z_][a-zA-Z0-9_]*(?=\s*\()'), self.function_format))
-                    
-                    # Classes (CapWords - starts with uppercase)
-                    self.highlighting_rules.append((re.compile(r'\b[A-Z][a-zA-Z0-9_]*\b'), self.class_format))
-                    
-                    # Variables (starts with lowercase or _)
-                    self.highlighting_rules.append((re.compile(r'\b[a-z_][a-zA-Z0-9_]*\b'), self.variable_format))
+                        # Functions (followed by '(')
+                        self.highlighting_rules.append((re.compile(r'\b[a-zA-Z_][a-zA-Z0-9_]*(?=\s*\()'), self.function_format))
+                        
+                        # Classes (CapWords - starts with uppercase)
+                        self.highlighting_rules.append((re.compile(r'\b[A-Z][a-zA-Z0-9_]*\b'), self.class_format))
+                        
+                        # Variables (starts with lowercase or _)
+                        self.highlighting_rules.append((re.compile(r'\b[a-z_][a-zA-Z0-9_]*\b'), self.variable_format))
+                    else:
+                        # For other languages, use simpler rules
+                        # Functions (followed by '(')
+                        self.highlighting_rules.append((re.compile(r'\b[a-zA-Z_][a-zA-Z0-9_]*(?=\s*\()'), self.function_format))
+                        
+                        # Classes (CapWords)
+                        self.highlighting_rules.append((re.compile(r'\b[A-Z][a-zA-Z0-9_]*\b'), self.class_format))
+
+                    # 9. Arguments (only Python)
+                    if self.lang in ['python', 'nim']:
+                        self.argument_pattern = re.compile(r'\([^()]*\)')
+                        self.highlighting_rules.append((self.argument_pattern, "argument"))
+
+                    # 10. Generic identifiers (fallback for all languages)
+                    self.highlighting_rules.append((re.compile(r'\b[a-zA-Z_][a-zA-Z0-9_]*\b'), self.identifier_format))
+
+                    # 11. Comments
+                    self.highlighting_rules.append((re.compile(r'//.*'), self.comment_format))
+                    self.highlighting_rules.append((re.compile(r'/\*.*?\*/', re.DOTALL), self.comment_format))
+                    if self.lang in ['python', 'nim', 'yaml', 'sh', 'bash', 'rb']:
+                        self.highlighting_rules.append((re.compile(r'#.*'), self.comment_format))
                 else:
-                    # For other languages, use simpler rules
-                    # Functions (followed by '(')
-                    self.highlighting_rules.append((re.compile(r'\b[a-zA-Z_][a-zA-Z0-9_]*(?=\s*\()'), self.function_format))
-                    
-                    # Classes (CapWords)
-                    self.highlighting_rules.append((re.compile(r'\b[A-Z][a-zA-Z0-9_]*\b'), self.class_format))
+                    # Markdown syntax highlighting
+                    header_format = QTextCharFormat()
+                    header_format.setForeground(QColor("#58a6ff")) # GitHub Blue
+                    header_format.setFontWeight(QFont.Bold)
+                    self.highlighting_rules.append((QRegularExpression(r"^#{1,6}\s+.*"), header_format))
 
-                # 9. Arguments (only Python)
-                if self.lang in ['python', 'nim']:
-                    self.argument_pattern = re.compile(r'\([^()]*\)')
-                    self.highlighting_rules.append((self.argument_pattern, "argument"))
+                    bold_format = QTextCharFormat()
+                    bold_format.setFontWeight(QFont.Bold)
+                    bold_format.setForeground(QColor("#d2a8ff"))
+                    self.highlighting_rules.append((QRegularExpression(r"\*\*[^*]+?\*\*|__[^_]+?__"), bold_format))
 
-                # 10. Generic identifiers (fallback for all languages)
-                self.highlighting_rules.append((re.compile(r'\b[a-zA-Z_][a-zA-Z0-9_]*\b'), self.identifier_format))
+                    italic_format = QTextCharFormat()
+                    italic_format.setFontItalic(True)
+                    italic_format.setForeground(QColor("#e5c07b"))
+                    self.highlighting_rules.append((QRegularExpression(r"(?<!\*)\*[^* \t\n][^*]*\*(?!\*)|(?<!_)_[^_ \t\n][^_]*_(?!_)"), italic_format))
 
-                # 11. Comments
-                self.highlighting_rules.append((re.compile(r'//.*'), self.comment_format))
-                self.highlighting_rules.append((re.compile(r'/\*.*?\*/', re.DOTALL), self.comment_format))
-                if self.lang in ['python', 'nim', 'yaml', 'sh', 'bash', 'rb']:
-                    self.highlighting_rules.append((re.compile(r'#.*'), self.comment_format))
+                    code_format = QTextCharFormat()
+                    code_format.setForeground(QColor("#f0883e")) # Orange
+                    code_format.setFontFamily("Consolas")
+                    self.highlighting_rules.append((QRegularExpression(r"`[^`]+`"), code_format))
+
+                    codeblock_format = QTextCharFormat()
+                    codeblock_format.setForeground(QColor("#f0883e"))
+                    codeblock_format.setFontWeight(QFont.Bold)
+                    self.highlighting_rules.append((QRegularExpression(r"^```.*"), codeblock_format))
+
+                    link_format = QTextCharFormat()
+                    link_format.setForeground(QColor("#7ee787")) # Green
+                    self.highlighting_rules.append((QRegularExpression(r"\[.*?\]\(.*?\)"), link_format))
+
+                    quote_format = QTextCharFormat()
+                    quote_format.setForeground(QColor("#8b949e")) # Grey
+                    quote_format.setFontItalic(True)
+                    self.highlighting_rules.append((QRegularExpression(r"^>.*"), quote_format))
+
+                    list_format = QTextCharFormat()
+                    list_format.setForeground(QColor("#79c0ff"))
+                    list_format.setFontWeight(QFont.Bold)
+                    self.highlighting_rules.append((QRegularExpression(r"^\s*([-*+]|\d+\.)\s+"), list_format))
+
+                    hr_format = QTextCharFormat()
+                    hr_format.setForeground(QColor("#484f58"))
+                    hr_format.setFontWeight(QFont.Bold)
+                    self.highlighting_rules.append((QRegularExpression(r"^(\*{3,}|-{3,}|_{3,})\s*$"), hr_format))
                 
                 # TRY TO APPLY EXTENSION HIGHLIGHTER
                 # Access main window's extension hooks
@@ -1395,6 +3226,17 @@ class Main(QMainWindow):
                     logger.debug(f"Failed to apply extension highlighter: {e}")
 
             def highlightBlock(self, text):
+                if self.lang in ("txt", "plaintext"):
+                    return
+
+                if self.lang == "markdown":
+                    for pattern, format_style in self.highlighting_rules:
+                        match_iterator = pattern.globalMatch(text)
+                        while match_iterator.hasNext():
+                            match = match_iterator.next()
+                            self.setFormat(match.capturedStart(), match.capturedLength(), format_style)
+                    return
+                
                 # 1. Apply generic syntax highlighting rules
                 for rule in reversed(self.highlighting_rules):
                     pattern = rule[0]
@@ -1676,7 +3518,13 @@ class Main(QMainWindow):
 
                 super().keyPressEvent(event)
 
-                lang = self.window()._get_lang_from_ext(os.path.splitext(self.property("file_path") or "")[1].lower())
+                ext = os.path.splitext(self.property("file_path") or "")[1].lower()
+                if ext == ".txt":
+                    if self.completer.popup().isVisible():
+                        self.completer.popup().hide()
+                    return
+
+                lang = self.window()._get_lang_from_ext(ext)
                 if lang in ["cpp", "c"]:
                     trigger_chars = ['"', "'", '(', '[', '{', '<', '.', '_', ' ', ':', '-', '=']
                 else:
@@ -1685,8 +3533,14 @@ class Main(QMainWindow):
                     QTimer.singleShot(50, self.trigger_completion)
 
             def trigger_completion(self):
+                ext = os.path.splitext(self.property("file_path") or "")[1].lower()
+                if ext == ".txt":
+                    if self.completer.popup().isVisible():
+                        self.completer.popup().hide()
+                    return
+
                 prefix = self.text_under_cursor().strip()
-                lang = self.window()._get_lang_from_ext(os.path.splitext(self.property("file_path") or "")[1].lower())
+                lang = self.window()._get_lang_from_ext(ext)
                 
                 if not prefix and self.toPlainText():
                     tc = self.textCursor()
@@ -1738,41 +3592,59 @@ class Main(QMainWindow):
                 else:
                     if self.completer.popup().isVisible():
                         self.completer.popup().hide()
-            
+        ext = os.path.splitext(file_path)[1].lower() if file_path else ""
         editor = CustomEditor()
         editor.setPlainText(content)
         if file_path:
             editor.setProperty("file_path", os.path.abspath(file_path))
-        
-        editor.textChanged.connect(self.on_editor_text_changed)
 
         editor.line_number_area = LineNumberArea(editor)
 
-        ext = os.path.splitext(file_path)[1].lower() if file_path else ""
         lang = self._get_lang_from_ext(ext)
-        editor.highlighter = CodeHighlighter(editor.document(), lang)
-        
-        # Apply extension highlighter if available
-        if hasattr(self, 'extension_hooks') and self.extension_hooks:
-            try:
-                editor.highlighter.apply_extension_highlighter(self.extension_hooks)
-            except Exception as e:
-                logger.debug(f"Failed to apply extension highlighter: {e}")
+        if ext == ".txt":
+            # Fallback: không highlight hay suggest syntax đối với file .txt
+            editor.highlighter = None
+        else:
+            editor.highlighter = CodeHighlighter(editor.document(), lang)
+            
+            # Apply extension highlighter if available
+            if hasattr(self, 'extension_hooks') and self.extension_hooks:
+                try:
+                    editor.highlighter.apply_extension_highlighter(self.extension_hooks)
+                except Exception as e:
+                    logger.debug(f"Failed to apply extension highlighter: {e}")
 
-        editor.textChanged.connect(lambda: self.auto_save_specific_editor(editor))
-        editor.textChanged.connect(self.on_text_changed_for_syntax)
-        editor.cursorPositionChanged.connect(self.on_cursor_activity)
-        editor.cursorPositionChanged.connect(self.update_cursor_position)
-        
-        return editor
+        if ext == ".md":
+            widget = MarkDownEditor(editor=editor, filename=os.path.abspath(file_path) if file_path else None)
+            if file_path:
+                widget.setProperty("file_path", os.path.abspath(file_path))
+            
+            widget.textChanged.connect(self.on_editor_text_changed)
+            widget.textChanged.connect(lambda: self.auto_save_specific_editor(widget))
+            widget.textChanged.connect(self.on_text_changed_for_syntax)
+            widget.cursorPositionChanged.connect(self.on_cursor_activity)
+            widget.cursorPositionChanged.connect(self.update_cursor_position)
+            return widget
+        else:
+            editor.textChanged.connect(self.on_editor_text_changed)
+            editor.textChanged.connect(lambda: self.auto_save_specific_editor(editor))
+            editor.textChanged.connect(self.on_text_changed_for_syntax)
+            editor.cursorPositionChanged.connect(self.on_cursor_activity)
+            editor.cursorPositionChanged.connect(self.update_cursor_position)
+            return editor
     def on_tab_changed(self, index):
         if index >= 0:
             self.editor = self.tabFile.widget(index)
-            self.current_file = self.editor.property("file_path")
-            if self.editor:
+            self.current_file = self.editor.property("file_path") if self.editor else None
+            if self.editor and hasattr(self.editor, 'toPlainText'):
                 self.last_current_text = self.editor.toPlainText()
                 if self.syntax_timer:
                     self.syntax_timer.start(100)
+            else:
+                self.last_current_text = ""
+                if self.syntax_view:
+                    self.syntax_view.clear()
+                    self.syntax_view.hide()
         else:
             self.editor = None
             self.current_file = None
@@ -1781,9 +3653,21 @@ class Main(QMainWindow):
                 self.syntax_view.hide()
         self.update_cursor_position()
         
+        # Cập nhật trạng thái cho action Recovery Hex (chỉ bật khi tab hiện tại là file binary)
+        if hasattr(self, 'recovery_hex_action'):
+            editor = self.tabFile.widget(index) if index >= 0 else None
+            is_bin = bool(editor and getattr(editor, 'is_binary', False) and hasattr(editor, 'recovery_from_blk'))
+            self.recovery_hex_action.setEnabled(is_bin)
+
+    def recovery_hex(self):
+        """Khôi phục nội dung file nhị phân từ file .blk cùng tên trong thư mục blank"""
+        editor = self.tabFile.currentWidget()
+        if editor and getattr(editor, 'is_binary', False) and hasattr(editor, 'recovery_from_blk'):
+            editor.recovery_from_blk()
+        
     def _load_config(self):
-        path_json = self.get_json_path()
-        config = {"file_used": {}, "theme_color": self.theme_color, "language": self.language}
+        path_json = get_json_path()
+        config = {"file_used": {}, "theme_color": self.theme_color, "web_browser": getattr(self, "web_browser", "auto"), "header_markdown": getattr(self, "header_markdown", DEFAULT_MARKDOWN_HEADER)}
         
         # Migrate old config from project directory if it exists
         old_config_path = Path(__file__).resolve().parent / "config_VNCode.json"
@@ -1812,7 +3696,7 @@ class Main(QMainWindow):
 
     def _save_config(self, config):
         try:
-            path_json = self.get_json_path()
+            path_json = get_json_path()
             # Ensure directory exists
             path_json.parent.mkdir(parents=True, exist_ok=True)
             with open(path_json, "w", encoding='utf-8') as f:
@@ -1828,10 +3712,11 @@ class Main(QMainWindow):
             self.theme_color = config["theme_color"]
         else:
             config["theme_color"] = self.theme_color
-        if "language" in config:
-            self.language = config["language"]
+        if "web_browser" in config:
+            self.web_browser = config["web_browser"]
         else:
-            config["language"] = self.language
+            config["web_browser"] = getattr(self, "web_browser", "auto")
+        config.pop("language", None)
         self.setStyleSheet(self.styleSheet().replace("#1e1e1e", self.theme_color))
         self._save_config(config)
 
@@ -1894,10 +3779,7 @@ class Main(QMainWindow):
         logger.info(f"Auto-save is now {'ON' if checked else 'OFF'}")
 
     def about_app(self):
-        if self.language == "en":
-            text = "VNCode IDE\nVersion 1.1\nAuthor: Nguyễn Trường Lâm\nEmail: nguyenvannghia1952tg@gmail.com\nteam: VNCore Lab"
-        else:
-            text = "VNCode IDE\nPhiên bản 1.1\nTác giả: Nguyễn Trường Lâm\nEmail: nguyenvannghia1952tg@gmail.com\nteam: VNCore Lab"
+        text = "VNCode IDE\nPhiên bản 1.1\nTác giả: Nguyễn Trường Lâm\nEmail: nguyenvannghia1952tg@gmail.com\nteam: VNCore Lab"
         QMessageBox.information(self, "About VNCode", text)
 
     def find_file_path(self, file_name):
@@ -1921,6 +3803,10 @@ class Main(QMainWindow):
             self.auto_save_specific_editor(editor)
 
     def auto_save_specific_editor(self, editor):
+        if getattr(editor, 'is_binary', False) or not hasattr(editor, 'toPlainText'):
+            if hasattr(editor, 'save_binary_file'):
+                editor.save_binary_file()
+            return
         file_path = editor.property("file_path")
         if not file_path or not os.path.exists(file_path):
             return
@@ -1941,6 +3827,11 @@ class Main(QMainWindow):
     def on_text_changed_for_syntax(self):
         if self.syntax_view:
             self.syntax_view.hide()
+        editor = self.tabFile.currentWidget() if hasattr(self, 'tabFile') else None
+        if editor:
+            fp = editor.property("file_path") or ""
+            if os.path.splitext(str(fp))[1].lower() == ".txt":
+                return
         if self.syntax_timer:
             self.syntax_timer.start(1000)
 
@@ -1948,7 +3839,7 @@ class Main(QMainWindow):
         if not self.syntax_view:
             return
         editor = self.tabFile.currentWidget()
-        if not editor:
+        if not editor or not hasattr(editor, 'textCursor') or editor.textCursor() is None:
             self.syntax_view.clear()
             self.syntax_view.hide()
             return
@@ -2011,7 +3902,12 @@ class Main(QMainWindow):
 
     def close_tab(self, index):
         editor = self.tabFile.widget(index)
-        file_path = editor.property("file_path")
+        file_path = editor.property("file_path") if editor else None
+        if editor and hasattr(editor, "stop_sound"):
+            try:
+                editor.stop_sound()
+            except Exception:
+                pass
         
         self.tabFile.removeTab(index)
         
@@ -2052,10 +3948,20 @@ class Main(QMainWindow):
                 ".bat": "bat",
                 ".sh": "sh",
                 ".ps1": "ps1",
+                ".html": "HTML",
+                ".css": "css",
+                ".js": "javascript",
+                ".mjs": "javascript",
+                ".cjs": "javascript",
             }
             
             icon_key = ext_to_icon.get(ext)
             if not icon_key:
+                binary_exts = self._get_non_lang_from_ext().get("ext_binary", [])
+                if ext in binary_exts:
+                    fallback_path = ICON_LANGUESE.get("unknow") or resource_path("icon/icon_L/icon_languese_unknow.png")
+                    if fallback_path and os.path.exists(fallback_path):
+                        return QIcon(fallback_path)
                 return None
             
             icon_path = ICON_LANGUESE.get(icon_key)
@@ -2106,9 +4012,18 @@ class Main(QMainWindow):
         for file_path, file_name in config.get("file_used", {}).items():
             if os.path.exists(file_path):
                 try:
-                    with open(file_path, "r", encoding='utf-8') as f:
-                        content = f.read()
+                    ext = os.path.splitext(file_path)[1].lower()
+                    if self.check_non_lang_from_ext(ext) and not self.is_non_code_file(ext):
+                        continue
+
+                    content = ""
+                    if not self.is_non_code_file(ext):
+                        with open(file_path, "r", encoding='utf-8') as f:
+                            content = f.read()
+
                     editor = self.create_editor(file_path, content)
+                    if not editor:
+                        continue
                     
                     tab_index = self.tabFile.addTab(editor, file_name)
                     self.adjust_tab_width(tab_index)
@@ -2120,7 +4035,6 @@ class Main(QMainWindow):
         
         if opened_any:
             self.tabFile.setCurrentIndex(0)
-        
         
         self.check_no_file()
 
@@ -2320,6 +4234,158 @@ class Main(QMainWindow):
         logger.warning(f"No runner found for {lang} ({ext})")
         return None, None, None
 
+    def select_web_browser(self, preferred_browser: str = None):
+        """Chọn trình duyệt web để mở HTML/CSS/JS (ưu tiên cài đặt thủ công hoặc trình duyệt phổ biến)."""
+        pref = preferred_browser if preferred_browser is not None else getattr(self, "web_browser", "auto")
+        return select_web_browser(pref)
+
+    def _find_or_create_web_entry(self, file_path: str) -> str:
+        """
+        Trả về file HTML để mở trên trình duyệt:
+        - Nếu file là .html/.htm: trả về chính nó.
+        - Nếu file là .css/.js: tìm file .html cùng thư mục có tham chiếu đến nó;
+          nếu không có thì tạo trang HTML preview tạm để trình duyệt chạy trực tiếp.
+        """
+        p = Path(os.path.abspath(file_path))
+        ext = p.suffix.lower()
+        if ext in (".html", ".htm"):
+            return str(p)
+
+        # Tìm file HTML cùng thư mục có nhúng file CSS/JS hiện tại
+        html_candidates = sorted(
+            [f for f in p.parent.iterdir() if f.is_file() and f.suffix.lower() in (".html", ".htm")],
+            key=lambda f: (0 if f.name.lower() in ("index.html", "index.htm") else (1 if f.stem == p.stem else 2), f.name.lower())
+        )
+        target_name_lower = p.name.lower()
+        for candidate in html_candidates:
+            try:
+                content = candidate.read_text(encoding="utf-8", errors="ignore").lower()
+                if target_name_lower in content:
+                    return str(candidate)
+            except Exception:
+                continue
+
+        # Không có HTML liên kết -> tạo file HTML preview tạm
+        preview_dir = Path(tempfile.gettempdir()) / "vncode_web_preview"
+        preview_dir.mkdir(parents=True, exist_ok=True)
+        slug = hashlib.md5(str(p).encode("utf-8")).hexdigest()[:10]
+        preview_path = preview_dir / f"preview_{p.stem}_{slug}.html"
+        file_uri = p.as_uri()
+        safe_name = html_module.escape(p.name)
+
+        if ext == ".css":
+            preview_html = f"""<!DOCTYPE html>
+<html lang="vi">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>CSS Preview - {safe_name}</title>
+    <link rel="stylesheet" href="{file_uri}">
+</head>
+<body>
+    <div id="app" class="container">
+        <header>
+            <h1>CSS Preview: {safe_name}</h1>
+            <nav><a href="#section">Link mẫu</a> | <a href="#form">Form mẫu</a></nav>
+        </header>
+        <main id="section" class="card">
+            <h2>Tiêu đề mẫu</h2>
+            <p>Đoạn văn bản mẫu để kiểm tra định dạng từ file <strong>{safe_name}</strong>.</p>
+            <ul>
+                <li>Mục danh sách 1</li>
+                <li>Mục danh sách 2</li>
+            </ul>
+            <form id="form">
+                <input type="text" placeholder="Ô nhập mẫu">
+                <button type="button">Nút mẫu</button>
+            </form>
+        </main>
+    </div>
+</body>
+</html>
+"""
+        else:
+            preview_html = f"""<!DOCTYPE html>
+<html lang="vi">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>JS Runner - {safe_name}</title>
+    <style>
+        body {{ background: #1e1e1e; color: #d4d4d4; font-family: Consolas, monospace; padding: 16px; margin: 0; }}
+        h2 {{ color: #569cd6; margin-top: 0; }}
+        #vncode-console {{ background: #141414; border: 1px solid #3c3c3c; padding: 12px; min-height: 160px; white-space: pre-wrap; border-radius: 4px; }}
+        .log-warn {{ color: #dcdcaa; }}
+        .log-err {{ color: #f48771; }}
+    </style>
+</head>
+<body>
+    <h2>JavaScript Runner: {safe_name}</h2>
+    <div id="app"></div>
+    <pre id="vncode-console"></pre>
+    <script>
+        (function() {{
+            const box = document.getElementById('vncode-console');
+            function appendLine(text, cls) {{
+                const span = document.createElement('div');
+                if (cls) span.className = cls;
+                span.textContent = text;
+                box.appendChild(span);
+            }}
+            function formatArgs(args) {{
+                return Array.from(args).map(a => {{
+                    if (typeof a === 'object' && a !== null) {{
+                        try {{ return JSON.stringify(a, null, 2); }} catch (_) {{ return String(a); }}
+                    }}
+                    return String(a);
+                }}).join(' ');
+            }}
+            const origLog = console.log, origWarn = console.warn, origErr = console.error, origInfo = console.info;
+            console.log = function() {{ appendLine(formatArgs(arguments)); origLog.apply(console, arguments); }};
+            console.info = function() {{ appendLine(formatArgs(arguments)); origInfo.apply(console, arguments); }};
+            console.warn = function() {{ appendLine('[WARN] ' + formatArgs(arguments), 'log-warn'); origWarn.apply(console, arguments); }};
+            console.error = function() {{ appendLine('[ERROR] ' + formatArgs(arguments), 'log-err'); origErr.apply(console, arguments); }};
+            window.addEventListener('error', function(e) {{
+                appendLine('[Uncaught Error] ' + e.message + ' (line ' + e.lineno + ')', 'log-err');
+            }});
+            window.addEventListener('unhandledrejection', function(e) {{
+                appendLine('[Unhandled Promise Rejection] ' + e.reason, 'log-err');
+            }});
+        }})();
+    </script>
+    <script src="{file_uri}"></script>
+</body>
+</html>
+"""
+        preview_path.write_text(preview_html, encoding="utf-8")
+        return str(preview_path)
+
+    def run_web_file(self, file_path: str):
+        """Mở file HTML, CSS hoặc JavaScript bằng trình duyệt web đã chọn."""
+        try:
+            target_html = self._find_or_create_web_entry(file_path)
+            browser_name, browser_path = self.select_web_browser()
+            target_uri = Path(os.path.abspath(target_html)).as_uri()
+
+            if browser_path and os.path.isfile(browser_path):
+                subprocess.Popen(
+                    [browser_path, target_uri],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+            else:
+                webbrowser.open(target_uri)
+
+            msg = f"Opening in {browser_name}: {target_html}"
+            logger.info(msg)
+            if self.terminal_output:
+                self.terminal_output.append(msg + "\n")
+            if self.statusBar:
+                self.statusBar.showMessage(f"Đang chạy bằng {browser_name}: {os.path.basename(target_html)}", 4000)
+        except Exception as e:
+            logger.error(f"Error opening web file in browser: {e}")
+            QMessageBox.warning(self, "Lỗi", f"Không thể mở trình duyệt cho '{os.path.basename(file_path)}':\n{e}")
+
     def run_current_file(self):
         if not self.tabFile.currentWidget():
             QMessageBox.warning(self, "Warning", "No file is open.")
@@ -2329,6 +4395,11 @@ class Main(QMainWindow):
         file_path = editor.property("file_path")
         if not file_path:
             QMessageBox.warning(self, "Warning", "File chưa lưu. Save trước khi run.")
+            return
+
+        ext = Path(file_path).suffix.lower()
+        if ext in (".html", ".htm", ".css", ".js"):
+            self.run_web_file(file_path)
             return
 
         # Use priority chain to find runner
@@ -2449,6 +4520,14 @@ class Main(QMainWindow):
         if not file_path:
             return
 
+        ext = os.path.splitext(file_path)[1].lower()
+        if self.check_non_lang_from_ext(ext) and not self.is_non_code_file(ext):
+            QMessageBox.information(
+                self, "Thông báo",
+                f"Định dạng '{ext}' hiện chưa được hỗ trợ trình xem phù hợp trong VNCode."
+            )
+            return
+
         abs_path = os.path.abspath(file_path)
         
         for i in range(self.tabFile.count()):
@@ -2458,15 +4537,20 @@ class Main(QMainWindow):
                 return
 
         try:
-            with open(file_path, "r", encoding='utf-8') as f:
-                content = f.read()
-            
             file_name = os.path.basename(file_path)
+            is_non_code = self.is_non_code_file(ext)
+            
+            content = ""
+            if not is_non_code:
+                with open(file_path, "r", encoding='utf-8') as f:
+                    content = f.read()
             
             curr_idx = self.tabFile.currentIndex()
-            if curr_idx >= 0:
+            if curr_idx >= 0 and not is_non_code:
                 curr_editor = self.tabFile.currentWidget()
-                if self.tabFile.tabText(curr_idx) == "Untitled" and not curr_editor.toPlainText():
+                if (self.tabFile.tabText(curr_idx) == "Untitled" 
+                        and hasattr(curr_editor, 'toPlainText') 
+                        and not curr_editor.toPlainText()):
                     curr_editor.setPlainText(content)
                     curr_editor.setProperty("file_path", abs_path)
                     self.tabFile.setTabText(curr_idx, file_name)
@@ -2475,13 +4559,15 @@ class Main(QMainWindow):
                     tab_index = curr_idx
                 else:
                     editor = self.create_editor(file_path, content)
-                    
+                    if not editor:
+                        return
                     tab_index = self.tabFile.addTab(editor, file_name)
                     self.adjust_tab_width(tab_index)
                     self.set_tab_icon(tab_index, abs_path)
             else:
                 editor = self.create_editor(file_path, content)
-                
+                if not editor:
+                    return
                 tab_index = self.tabFile.addTab(editor, file_name)
                 self.adjust_tab_width(tab_index)
                 self.set_tab_icon(tab_index, abs_path)
@@ -2496,19 +4582,6 @@ class Main(QMainWindow):
         except Exception as e:
             logger.error(f"Open file error: {e}")
 
-    def get_vncode_config_dir(self) -> Path:
-        """Get VNCode config directory in %APPDATA%/VNCode/."""
-        appdata = os.environ.get("APPDATA", "")
-        if not appdata:
-            appdata = str(Path.home() / "AppData" / "Roaming")
-        config_dir = Path(appdata) / "VNCode"
-        config_dir.mkdir(parents=True, exist_ok=True)
-        return config_dir
-    
-    def get_json_path(self):
-        """Get path to config_VNCode.json in %APPDATA%/VNCode/."""
-        return self.get_vncode_config_dir() / "config_VNCode.json"
-    
     def check_no_file(self):
         if self.tabFile.count() == 0:
             if self.label is None:
@@ -2544,6 +4617,13 @@ class Main(QMainWindow):
             return
             
         editor = self.tabFile.currentWidget()
+        if getattr(editor, 'is_binary', False) or not hasattr(editor, 'toPlainText'):
+            # File dạng binary / non-code editor: lưu dữ liệu nhị phân chuyên dụng
+            if hasattr(editor, 'save_binary_file'):
+                editor.save_binary_file()
+                self.clean_label()
+            return
+            
         current_path = editor.property("file_path")
         
         try:
@@ -2582,6 +4662,9 @@ class Main(QMainWindow):
             return
             
         editor = self.tabFile.currentWidget()
+        if getattr(editor, 'is_binary', False) or not hasattr(editor, 'toPlainText'):
+            return
+            
         try:
             file_path, _ = QFileDialog.getSaveFileName(self, "Save as File", "", self._build_save_filter())
             if file_path:
@@ -2619,7 +4702,22 @@ class Main(QMainWindow):
     def open_settings(self):
         dialog = QDialog(self)
         dialog.setWindowTitle("Settings")
+        dialog.setMinimumWidth(480)
+        dialog.setStyleSheet("""
+            QDialog { background-color: #252526; color: #d4d4d4; }
+            QLabel { color: #d4d4d4; font-size: 13px; }
+            QComboBox, QTextEdit {
+                background-color: #1e1e1e; color: #d4d4d4;
+                border: 1px solid #3c3c3c; padding: 4px 6px; border-radius: 3px;
+            }
+            QPushButton {
+                background-color: #2d2d2d; color: #d4d4d4;
+                border: 1px solid #3c3c3c; padding: 5px 12px; border-radius: 3px;
+            }
+            QPushButton:hover { background-color: #3c3c3c; border-color: #007acc; }
+        """)
         layout = QVBoxLayout(dialog)
+
         color_label = QLabel("Theme color:", dialog)
         layout.addWidget(color_label)
         color_combo = QComboBox(dialog)
@@ -2632,27 +4730,72 @@ class Main(QMainWindow):
                 break
         color_combo.setCurrentIndex(current_index)
         layout.addWidget(color_combo)
-        lang_label = QLabel("Language:", dialog)
-        layout.addWidget(lang_label)
-        lang_combo = QComboBox(dialog)
-        lang_combo.addItem("Tiếng Việt", "vi")
-        lang_combo.addItem("English", "en")
-        if self.language == "en":
-            lang_combo.setCurrentIndex(1)
-        else:
-            lang_combo.setCurrentIndex(0)
-        layout.addWidget(lang_combo)
+
+        # Mục chọn trình duyệt web (tự động ưu tiên hoặc chọn thủ công)
+        browser_label = QLabel("Trình duyệt Web (chạy HTML / CSS / JavaScript):", dialog)
+        layout.addWidget(browser_label)
+        browser_row = QHBoxLayout()
+        browser_combo = QComboBox(dialog)
+        browser_combo.addItem("Tự động (Ưu tiên trình duyệt phổ biến)", "auto")
+
+        detected_browsers = detect_available_browsers()
+        for b_name, b_path in detected_browsers:
+            browser_combo.addItem(f"{b_name} — {b_path}", b_path)
+
+        curr_browser = getattr(self, "web_browser", "auto") or "auto"
+        matched_idx = 0
+        for i in range(browser_combo.count()):
+            item_val = browser_combo.itemData(i)
+            if item_val and os.path.normcase(str(item_val)) == os.path.normcase(str(curr_browser)):
+                matched_idx = i
+                break
+        if matched_idx == 0 and curr_browser.lower() != "auto":
+            browser_combo.addItem(f"Thủ công: {os.path.basename(curr_browser)} — {curr_browser}", curr_browser)
+            matched_idx = browser_combo.count() - 1
+        browser_combo.setCurrentIndex(matched_idx)
+
+        browse_browser_btn = QPushButton("Chọn thủ công...", dialog)
+        def on_browse_browser():
+            file_filter = "Executable (*.exe);;All Files (*)" if os.name == "nt" else "All Files (*)"
+            chosen_path, _ = QFileDialog.getOpenFileName(dialog, "Chọn trình duyệt web", "", file_filter)
+            if chosen_path:
+                abs_chosen = os.path.abspath(chosen_path)
+                for i in range(browser_combo.count()):
+                    if browser_combo.itemData(i) and os.path.normcase(str(browser_combo.itemData(i))) == os.path.normcase(abs_chosen):
+                        browser_combo.setCurrentIndex(i)
+                        return
+                browser_combo.addItem(f"Thủ công: {os.path.basename(abs_chosen)} — {abs_chosen}", abs_chosen)
+                browser_combo.setCurrentIndex(browser_combo.count() - 1)
+
+        browse_browser_btn.clicked.connect(on_browse_browser)
+        browser_row.addWidget(browser_combo, 1)
+        browser_row.addWidget(browse_browser_btn)
+        layout.addLayout(browser_row)
+
+        header_label = QLabel("Markdown HTML Header:", dialog)
+        layout.addWidget(header_label)
+        header_html_setting = QTextEdit()
+        curr_header = getattr(self, "header_markdown", "") or DEFAULT_MARKDOWN_HEADER
+        header_html_setting.setPlainText(curr_header)
+        header_html_setting.setPlaceholderText("Chỉnh HTML header/style mặc định cho markdown (<header> và <body> đã có sẵn)")
+        layout.addWidget(header_html_setting)
+
         buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel, dialog)
         layout.addWidget(buttons)
         buttons.accepted.connect(dialog.accept)
         buttons.rejected.connect(dialog.reject)
+        
         if dialog.exec_() == QDialog.Accepted:
             self.theme_color = color_combo.currentData()
-            self.language = lang_combo.currentData()
+            self.web_browser = browser_combo.currentData() or "auto"
+            new_header = header_html_setting.toPlainText().strip()
+            self.header_markdown = new_header if new_header else DEFAULT_MARKDOWN_HEADER
             self.setStyleSheet(self.styleSheet().replace("#1e1e1e", self.theme_color))
             config = self._load_config()
             config["theme_color"] = self.theme_color
-            config["language"] = self.language
+            config["web_browser"] = self.web_browser
+            config["header_markdown"] = self.header_markdown
+            config.pop("language", None)
             self._save_config(config)
 
     def run_multicore(self):
@@ -3098,5 +5241,5 @@ def run():
 if __name__ == '__main__':
     run()
 
-#2025 VNCORE LAB (VNCode authored by Nguyễn Trường Lâm)
-#command build: pyinstaller --onedir --noconfirm --icon="icon_VNCode.ico" --add-data "fill_module.py;." --add-data "list_module.py;." --add-data "icon_VNCode.ico;." --add-data "close_hover.svg;." --add-data "close.svg;." --add-data "marketplace_widget.py;." --add-data "api.py;." --add-data "core.py;." --add-data "icon/icon_L;icon/icon_L" run.py
+#2025 VNCORE LAB (VNCode authored by Nguyễn Trường Lâm, Trương Lê Bảo Nam)
+#command build: pyinstaller --onedir --noconfirm --hide-console hide-early --icon="icon_VNCode.ico" --add-data "fill_module.py;." --add-data "list_module.py;." --add-data "icon_VNCode.ico;." --add-data "close_hover.svg;." --add-data "close.svg;." --add-data "marketplace_widget.py;." --add-data "api.py;." --add-data "core.py;." --add-data "icon/icon_L;icon/icon_L" run.py
